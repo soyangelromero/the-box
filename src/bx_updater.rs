@@ -1,0 +1,400 @@
+//! Download, cache and inject the Better xCloud userscript.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use ureq::config::Config;
+use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::Agent;
+
+use crate::ipc::BxScriptStatus;
+
+/// GitHub API endpoint used to discover the latest release.
+pub const RELEASE_API_URL: &str =
+    "https://api.github.com/repos/redphx/better-xcloud/releases/latest";
+/// Stable fallback download URL for the userscript.
+pub const DOWNLOAD_URL: &str =
+    "https://github.com/redphx/better-xcloud/releases/latest/download/better-xcloud.user.js";
+/// Filename of the cached userscript.
+pub const SCRIPT_FILENAME: &str = "better-xcloud.user.js";
+/// Filename of the cached metadata.
+pub const META_FILENAME: &str = "better-xcloud.meta.json";
+
+const USER_AGENT: &str = "xcloud-rs/0.1";
+const REQUEST_TIMEOUT_SECS: u64 = 25;
+const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+const MIN_SCRIPT_BYTES: usize = 10_000;
+
+/// Metadata persisted next to the cached userscript.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BxMeta {
+    /// Release tag the script was downloaded from.
+    pub version: String,
+    /// Download time as a Unix timestamp.
+    pub downloaded_at_unix: u64,
+    /// Script size in bytes.
+    pub bytes: usize,
+}
+
+/// Returns the current status of the cached userscript.
+pub fn get_status(scripts_dir: &Path) -> BxScriptStatus {
+    let script_path = scripts_dir.join(SCRIPT_FILENAME);
+    if !script_path.is_file() {
+        return BxScriptStatus::default();
+    }
+
+    let version = std::fs::read_to_string(scripts_dir.join(META_FILENAME))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BxMeta>(&raw).ok())
+        .map(|meta| meta.version);
+
+    BxScriptStatus {
+        installed: true,
+        version,
+        path: Some(script_path.to_string_lossy().into_owned()),
+        updating: false,
+        last_error: None,
+    }
+}
+
+/// Returns the cached userscript source, if it exists and can be read.
+pub fn load_cached_script(scripts_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(scripts_dir.join(SCRIPT_FILENAME)).ok()
+}
+
+/// Downloads the latest Better xCloud release and stores it in `scripts_dir`.
+///
+/// The script and its metadata are written atomically, so a failed download
+/// never corrupts a previously cached copy.
+pub fn download_or_update(scripts_dir: &Path) -> Result<BxScriptStatus, String> {
+    let agent = build_agent();
+
+    let (version, download_url) =
+        fetch_release(&agent).unwrap_or_else(|_| ("latest".to_string(), DOWNLOAD_URL.to_string()));
+
+    let mut response = agent
+        .get(&download_url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|err| format!("no se pudo descargar Better xCloud: {err}"))?;
+
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_SCRIPT_BYTES)
+        .read_to_string()
+        .map_err(|err| format!("respuesta inválida de Better xCloud: {err}"))?;
+
+    if body.len() <= MIN_SCRIPT_BYTES {
+        return Err(format!(
+            "el script de Better xCloud es demasiado corto ({} bytes)",
+            body.len()
+        ));
+    }
+
+    if !body.contains("Better xCloud") && !body.contains("BX_FLAGS") {
+        return Err("el script descargado no parece ser Better xCloud".to_string());
+    }
+
+    std::fs::create_dir_all(scripts_dir)
+        .map_err(|err| format!("no se pudo crear {}: {err}", scripts_dir.display()))?;
+
+    let script_path = scripts_dir.join(SCRIPT_FILENAME);
+    write_atomic(&script_path, body.as_bytes())
+        .map_err(|err| format!("no se pudo guardar el script: {err}"))?;
+
+    let meta = BxMeta {
+        version: version.clone(),
+        downloaded_at_unix: unix_now(),
+        bytes: body.len(),
+    };
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|err| format!("no se pudo serializar la metadata: {err}"))?;
+    write_atomic(&scripts_dir.join(META_FILENAME), &meta_json)
+        .map_err(|err| format!("no se pudo guardar la metadata: {err}"))?;
+
+    Ok(BxScriptStatus {
+        installed: true,
+        version: Some(version),
+        path: Some(script_path.to_string_lossy().into_owned()),
+        updating: false,
+        last_error: None,
+    })
+}
+
+/// Wraps the raw userscript in an IIFE that only runs on the classic
+/// `www.xbox.com` portal when the app is configured for it.
+///
+/// Defers execution until `document.documentElement` exists so Better xCloud's
+/// initial `addCss()` call succeeds even when injected at `document-created`.
+pub fn wrap_better_xcloud_for_webview(raw_script: &str) -> String {
+    format!(
+        concat!(
+            "(function () {{\n",
+            "  if (window !== window.top) return;\n",
+            "  var config = window.__XCLOUD_RS_CONFIG__;\n",
+            "  if (!config || config.portal_mode !== 'classic_better_xcloud') return;\n",
+            "  if (location.hostname !== 'www.xbox.com') return;\n",
+            "  var path = location.pathname;\n",
+            "  if (!/^\\/(?:[^/]+\\/)?play(?:\\/|$)/i.test(path) && !/^\\/[^/]+\\/auth\\/msa(?:\\/|$)/i.test(path)) return;\n",
+            "  window.__XCLOUD_RS_BX_ACTIVE__ = true;\n",
+            "  var ran = false;\n",
+            "  function runBx() {{\n",
+            "    if (ran || !document.documentElement) return;\n",
+            "    ran = true;\n",
+            "    try {{\n",
+            "{script}\n",
+            "    }} catch (err) {{\n",
+            "      console.error('[xcloud-rs] Better xCloud runtime error', err);\n",
+            "      window.__XCLOUD_RS_BX_ACTIVE__ = false;\n",
+            "    }}\n",
+            "  }}\n",
+            "  if (document.documentElement) {{\n",
+            "    runBx();\n",
+            "  }} else {{\n",
+            "    try {{\n",
+            "      var obs = new MutationObserver(function () {{\n",
+            "        if (document.documentElement) {{\n",
+            "          obs.disconnect();\n",
+            "          runBx();\n",
+            "        }}\n",
+            "      }});\n",
+            "      obs.observe(document, {{ childList: true }});\n",
+            "    }} catch (e) {{}}\n",
+            "    document.addEventListener('DOMContentLoaded', runBx, {{ once: true }});\n",
+            "  }}\n",
+            "}})();\n"
+        ),
+        script = raw_script
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseInfo {
+    tag_name: Option<String>,
+    assets: Option<Vec<ReleaseAsset>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAsset {
+    name: Option<String>,
+    browser_download_url: Option<String>,
+}
+
+fn build_agent() -> Agent {
+    let config = Config::builder()
+        .timeout_global(Some(Duration::from_secs(REQUEST_TIMEOUT_SECS)))
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .build(),
+        )
+        .build();
+    config.new_agent()
+}
+
+fn is_trusted_download_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+fn fetch_release(agent: &Agent) -> Result<(String, String), String> {
+    let mut response = agent
+        .get(RELEASE_API_URL)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|err| format!("release API: {err}"))?;
+
+    let release: ReleaseInfo = response
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_json()
+        .map_err(|err| format!("release JSON: {err}"))?;
+
+    let version = release.tag_name.unwrap_or_else(|| "latest".to_string());
+    let download_url = release
+        .assets
+        .unwrap_or_default()
+        .into_iter()
+        .find(|asset| asset.name.as_deref() == Some(SCRIPT_FILENAME))
+        .and_then(|asset| asset.browser_download_url)
+        .filter(|url| is_trusted_download_url(url))
+        .unwrap_or_else(|| DOWNLOAD_URL.to_string());
+
+    Ok((version, download_url))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = tmp_path(path);
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("xcloud-rs-bx-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn status_is_empty_without_a_script() {
+        let dir = temp_dir();
+        let status = get_status(&dir);
+        assert!(!status.installed);
+        assert!(status.version.is_none());
+        assert!(status.path.is_none());
+        assert!(!status.updating);
+        assert!(status.last_error.is_none());
+        assert!(load_cached_script(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_cached_script_and_metadata() {
+        let dir = temp_dir();
+        let script_path = dir.join(SCRIPT_FILENAME);
+        std::fs::write(&script_path, "// Better xCloud\nconsole.log('BX_FLAGS');").unwrap();
+        let meta = BxMeta {
+            version: "v9.9.9".to_string(),
+            downloaded_at_unix: 1_700_000_000,
+            bytes: 42,
+        };
+        std::fs::write(dir.join(META_FILENAME), serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let status = get_status(&dir);
+        assert!(status.installed);
+        assert_eq!(status.version.as_deref(), Some("v9.9.9"));
+        assert_eq!(
+            status.path.as_deref(),
+            Some(script_path.to_string_lossy().as_ref())
+        );
+        assert!(!status.updating);
+        assert!(status.last_error.is_none());
+
+        let cached = load_cached_script(&dir).unwrap();
+        assert!(cached.contains("Better xCloud"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_tolerates_corrupt_metadata() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(SCRIPT_FILENAME), "script").unwrap();
+        std::fs::write(dir.join(META_FILENAME), "{not json").unwrap();
+
+        let status = get_status(&dir);
+        assert!(status.installed);
+        assert!(status.version.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapper_guards_execution_and_embeds_script() {
+        let wrapped = wrap_better_xcloud_for_webview("console.log('bx');");
+        assert!(wrapped.starts_with("(function () {"));
+        assert!(wrapped.ends_with("})();\n"));
+        assert!(wrapped.contains("window !== window.top"));
+        assert!(wrapped.contains("config.portal_mode !== 'classic_better_xcloud'"));
+        assert!(wrapped.contains("location.hostname !== 'www.xbox.com'"));
+        assert!(wrapped.contains("/^\\/(?:[^/]+\\/)?play(?:\\/|$)/i"));
+        assert!(wrapped.contains("/^\\/[^/]+\\/auth\\/msa(?:\\/|$)/i"));
+        assert!(wrapped.contains("window.__XCLOUD_RS_BX_ACTIVE__ = true;"));
+        assert!(wrapped.contains("window.__XCLOUD_RS_BX_ACTIVE__ = false;"));
+        assert!(wrapped.contains("document.documentElement"));
+        assert!(wrapped.contains("console.log('bx');"));
+    }
+
+    #[test]
+    fn meta_roundtrips_through_json() {
+        let meta = BxMeta {
+            version: "v1.2.3".to_string(),
+            downloaded_at_unix: 42,
+            bytes: 1234,
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        let restored: BxMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, meta);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = temp_dir();
+        let path = dir.join("file.txt");
+        std::fs::write(&path, "old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!tmp_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constants_match_upstream_locations() {
+        assert!(RELEASE_API_URL.ends_with("/repos/redphx/better-xcloud/releases/latest"));
+        assert!(DOWNLOAD_URL.ends_with("/better-xcloud.user.js"));
+        assert_eq!(SCRIPT_FILENAME, "better-xcloud.user.js");
+        assert_eq!(META_FILENAME, "better-xcloud.meta.json");
+    }
+
+    #[test]
+    fn download_url_validation_allows_only_trusted_github_hosts() {
+        assert!(is_trusted_download_url(DOWNLOAD_URL));
+        assert!(is_trusted_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_trusted_download_url(
+            "https://release-assets.githubusercontent.com/123"
+        ));
+        assert!(!is_trusted_download_url(
+            "http://github.com/redphx/better-xcloud"
+        ));
+        assert!(!is_trusted_download_url(
+            "https://evil.com/better-xcloud.user.js"
+        ));
+        assert!(!is_trusted_download_url(
+            "https://evil.com\\@github.com/better-xcloud.user.js"
+        ));
+    }
+}

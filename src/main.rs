@@ -1,0 +1,903 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! XCloud-RS — Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client.
+//!
+//! # Structure
+//!
+//! The binary is a thin native host around a WebView2 instance:
+//!
+//! * [`config`] persists user settings and resolves the data directories.
+//! * [`webview_net`] installs the WebView2 network/permission hooks and owns
+//!   the document-start script bundle and the shared gamepad buffer.
+//! * [`gamepad`] polls XInput on a background thread and publishes snapshots
+//!   directly into that shared buffer (zero-IPC during gameplay).
+//! * [`ipc`] defines the JSON messages exchanged with the injected scripts.
+//! * [`regions`] measures TCP latency against the Xbox streaming regions.
+//! * [`bx_updater`] downloads and caches the Better xCloud userscript.
+//! * [`tray`] and [`win_opt`] provide the Windows tray menu and OS-level
+//!   optimisation helpers.
+//!
+//! # Event loop
+//!
+//! `tao` drives a single UI thread. WebView2 IPC callbacks, tray menu events
+//! and worker threads (region ping, Better xCloud update, memory trimming)
+//! post [`UserEvent`] values into the loop; the loop updates [`AppState`] and
+//! then talks back to the page through the IPC bridge or WebView2 messages.
+//!
+//! # Threading
+//!
+//! Only the UI thread touches the window, the WebView2 controller and the
+//! configuration. The XInput thread receives a raw view of the shared buffer
+//! and a proxy for non-hot-path notifications; it is shut down before the
+//! buffer is released. Network and memory helpers use short-lived threads and
+//! return their results through the event proxy.
+
+mod bx_updater;
+mod config;
+mod gamepad;
+mod ipc;
+mod regions;
+mod tray;
+mod webview_net;
+mod win_opt;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowExtWindows;
+use tao::window::{Fullscreen, WindowBuilder};
+use tray_icon::menu::{MenuEvent, MenuId};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+use crate::config::{AppConfig, PortalMode};
+use crate::ipc::{BxScriptStatus, DiscoveredRegion, HostEvent, IpcRequest, MemorySnapshot};
+use crate::tray::{AppTray, TrayAction};
+use crate::webview_net::{NetInterceptState, WebViewNetController};
+
+const BX_BRIDGE_JS: &str = include_str!("../assets/js/bx_bridge.js");
+const XCLOUD_CORE_JS: &str = include_str!("../assets/js/xcloud_core.js");
+const OVERLAY_UI_JS: &str = include_str!("../assets/js/overlay_ui.js");
+const MAX_SCREENSHOT_B64_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_WINDOW_TITLE: &str = "XCloud-RS — Xbox Cloud Gaming & Remote Play";
+
+/// Events routed into the main `tao` event loop from IPC, tray, and worker threads.
+enum UserEvent {
+    Ipc(String),
+    TrayMenu(MenuId),
+    PingDone(Vec<regions::RegionPingResult>),
+    BxUpdateDone(Result<BxScriptStatus, String>),
+    MemoryMeasured(MemorySnapshot),
+    GamepadMsg(gamepad::GamepadMessage),
+    TrimDone {
+        trimmed_root: bool,
+        memory: MemorySnapshot,
+        notify: bool,
+    },
+    NavigateTarget(String),
+    ReloadPage,
+}
+
+struct AppState {
+    config: AppConfig,
+    bx_status: BxScriptStatus,
+    bx_cached_raw: Option<String>,
+    discovered_regions: Vec<DiscoveredRegion>,
+    last_memory: MemorySnapshot,
+    is_fullscreen: bool,
+    is_streaming: bool,
+    is_window_visible: bool,
+    is_webview_suspended: bool,
+    ping_in_flight: bool,
+    trim_in_flight: bool,
+}
+
+impl AppState {
+    fn sync_event(&self) -> HostEvent {
+        HostEvent::StateSync {
+            config: self.config.clone(),
+            bypass_ip: self.config.resolved_bypass_ip(),
+            catalog: regions::catalog_json(),
+            discovered_regions: self.discovered_regions.clone(),
+            memory: self.last_memory.clone(),
+            bx_status: self.bx_status.clone(),
+            is_fullscreen: self.is_fullscreen,
+        }
+    }
+}
+
+fn build_document_bundle(config: &AppConfig, bx_cached_raw: Option<&str>) -> String {
+    let include_bx = config.portal_mode == PortalMode::ClassicBetterXcloud;
+    let extra = if include_bx {
+        bx_cached_raw.map_or(0, str::len)
+    } else {
+        0
+    };
+    let mut out = String::with_capacity(64 * 1024 + extra);
+    out.push_str(&ipc::config_bootstrap_script(config));
+    out.push('\n');
+    out.push_str(BX_BRIDGE_JS);
+    out.push('\n');
+    out.push_str(XCLOUD_CORE_JS);
+    out.push('\n');
+    if include_bx {
+        if let Some(raw) = bx_cached_raw {
+            out.push_str(&bx_updater::wrap_better_xcloud_for_webview(raw));
+            out.push('\n');
+        }
+    }
+    out.push_str(OVERLAY_UI_JS);
+    out
+}
+
+fn send_host_event(webview: &WebView, event: &HostEvent) {
+    let js = ipc::host_event_to_js(event);
+    let _ = webview.evaluate_script(&js);
+}
+
+fn send_toast(webview: &WebView, level: &str, message: impl Into<String>) {
+    send_host_event(
+        webview,
+        &HostEvent::Toast {
+            level: level.to_string(),
+            message: message.into(),
+        },
+    );
+}
+
+fn spawn_memory_measure(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let snapshot = win_opt::measure_memory_tree();
+        let _ = proxy.send_event(UserEvent::MemoryMeasured(snapshot));
+    });
+}
+
+fn spawn_memory_trim(state: &mut AppState, proxy: EventLoopProxy<UserEvent>, notify: bool) {
+    if state.trim_in_flight {
+        return;
+    }
+    state.trim_in_flight = true;
+    std::thread::spawn(move || {
+        let trimmed_root = win_opt::trim_working_set();
+        let memory = win_opt::measure_memory_tree();
+        let _ = proxy.send_event(UserEvent::TrimDone {
+            trimmed_root,
+            memory,
+            notify,
+        });
+    });
+}
+
+fn spawn_bx_update(state: &mut AppState, webview: &WebView, proxy: EventLoopProxy<UserEvent>) {
+    if state.bx_status.updating {
+        return;
+    }
+    state.bx_status.updating = true;
+    state.bx_status.last_error = None;
+    send_host_event(
+        webview,
+        &HostEvent::BxStatus {
+            status: state.bx_status.clone(),
+        },
+    );
+
+    let scripts_dir = config::scripts_dir();
+    std::thread::spawn(move || {
+        let result = bx_updater::download_or_update(&scripts_dir);
+        let _ = proxy.send_event(UserEvent::BxUpdateDone(result));
+    });
+}
+
+fn is_allowed_host(host: &str, allowed: &[&str]) -> bool {
+    let host = host.to_ascii_lowercase();
+    allowed.iter().any(|domain| {
+        host == *domain
+            || (host.len() > domain.len()
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+                && host.ends_with(domain))
+    })
+}
+
+fn extract_https_host(raw: &str) -> Option<String> {
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    parsed.host_str().map(str::to_ascii_lowercase)
+}
+
+fn is_allowed_ipc_origin(uri: &str) -> bool {
+    let Some(host) = extract_https_host(uri) else {
+        return false;
+    };
+    matches!(host.as_str(), "play.xbox.com" | "www.xbox.com")
+}
+
+fn is_allowed_auth_or_xbox_popup(url: &str) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    let Some(host) = extract_https_host(url) else {
+        return false;
+    };
+    is_allowed_host(
+        &host,
+        &[
+            "xbox.com",
+            "live.com",
+            "microsoftonline.com",
+            "microsoft.com",
+            "msftauth.net",
+            "msauth.net",
+        ],
+    )
+}
+
+fn is_allowed_navigation_url(url: &str) -> bool {
+    let Some(host) = extract_https_host(url) else {
+        return false;
+    };
+    is_allowed_host(
+        &host,
+        &[
+            "play.xbox.com",
+            "www.xbox.com",
+            "xbox.com",
+            "login.live.com",
+            "login.microsoftonline.com",
+            "account.microsoft.com",
+        ],
+    )
+}
+
+fn sanitize_screenshot_path(name: Option<&str>) -> PathBuf {
+    let fallback_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let cleaned: String = name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+
+    let stem = cleaned.trim_matches('.');
+    let filename = if stem.is_empty() {
+        format!("xcloud-{fallback_ts}.png")
+    } else if stem.to_ascii_lowercase().ends_with(".png") {
+        stem.to_string()
+    } else {
+        format!("{stem}.png")
+    };
+
+    config::screenshots_dir().join(filename)
+}
+
+/// Navigation performed once the updated document bundle finishes registering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostConfigAction {
+    None,
+    Reload,
+    NavigateTarget,
+}
+
+fn apply_config_update(
+    state: &mut AppState,
+    new_config: AppConfig,
+    action: PostConfigAction,
+    webview: &WebView,
+    net_controller: &mut WebViewNetController,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    let old_mode = state.config.portal_mode;
+    let old_locale = state.config.sanitized_locale();
+    let old_low_latency = state.config.low_latency_flags;
+
+    state.config = new_config;
+    if let Err(err) = state.config.save() {
+        send_toast(webview, "error", format!("Error al guardar config: {err}"));
+    }
+
+    if state.config.bypass_country == crate::config::BypassCountry::Custom
+        && state.config.resolved_bypass_ip().is_none()
+    {
+        send_toast(
+            webview,
+            "warn",
+            "IP de bypass personalizada inválida: bypass desactivado.",
+        );
+    }
+
+    win_opt::apply_process_priority(state.config.process_priority);
+    if state.is_streaming {
+        win_opt::set_prevent_sleep(state.config.prevent_sleep);
+    }
+
+    net_controller.update_net_state(
+        state.config.block_telemetry,
+        state.config.resolved_bypass_ip(),
+        state.config.portal_mode == PortalMode::ClassicBetterXcloud,
+    );
+
+    // A bypass/locale change must not keep the territory resolved from the
+    // previous cookie; clear it before the reload/navigation happens.
+    net_controller.clear_territory_cookie();
+
+    let target_changed =
+        state.config.portal_mode != old_mode || state.config.sanitized_locale() != old_locale;
+
+    let bundle = build_document_bundle(&state.config, state.bx_cached_raw.as_deref());
+    let nav_proxy = proxy.clone();
+    let next_url = state.config.target_url();
+    let effective_action = if target_changed {
+        PostConfigAction::NavigateTarget
+    } else {
+        action
+    };
+    let on_bundle_ready: Option<Box<dyn FnOnce()>> = match effective_action {
+        PostConfigAction::NavigateTarget => Some(Box::new(move || {
+            let _ = nav_proxy.send_event(UserEvent::NavigateTarget(next_url));
+        })),
+        PostConfigAction::Reload => Some(Box::new(move || {
+            let _ = nav_proxy.send_event(UserEvent::ReloadPage);
+        })),
+        PostConfigAction::None => None,
+    };
+    net_controller.set_document_bundle_then(&bundle, on_bundle_ready);
+
+    let _ = webview.evaluate_script(&ipc::config_bootstrap_script(&state.config));
+
+    if state.config.portal_mode == PortalMode::ClassicBetterXcloud
+        && !state.bx_status.installed
+        && !state.bx_status.updating
+    {
+        spawn_bx_update(state, webview, proxy.clone());
+    }
+
+    send_host_event(webview, &state.sync_event());
+
+    if state.config.low_latency_flags != old_low_latency {
+        send_toast(
+            webview,
+            "warn",
+            "Los flags GPU de WebView2 requieren reiniciar la app para aplicarse.",
+        );
+    }
+}
+
+fn toggle_fullscreen(state: &mut AppState, window: &tao::window::Window, webview: &WebView) {
+    state.is_fullscreen = !state.is_fullscreen;
+    if state.is_fullscreen {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    } else {
+        window.set_fullscreen(None);
+    }
+    send_host_event(webview, &state.sync_event());
+}
+
+fn main() {
+    let initial_config = AppConfig::load();
+    win_opt::apply_process_priority(initial_config.process_priority);
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title(DEFAULT_WINDOW_TITLE)
+        .with_inner_size(LogicalSize::new(1280.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(800.0, 500.0))
+        .build(&event_loop)
+        .expect("No se pudo crear la ventana principal");
+
+    let mut web_context = WebContext::new(Some(config::webview_data_dir()));
+    let ipc_proxy = proxy.clone();
+    let chromium_args = webview_net::build_chromium_args(initial_config.low_latency_flags);
+
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url("about:blank")
+        .with_additional_browser_args(chromium_args)
+        .with_devtools(cfg!(debug_assertions))
+        .with_background_color((16, 16, 16, 255))
+        .with_ipc_handler(move |request| {
+            let origin = request.uri().to_string();
+            if !is_allowed_ipc_origin(&origin) {
+                return;
+            }
+            let _ = ipc_proxy.send_event(UserEvent::Ipc(request.into_body()));
+        })
+        .with_new_window_req_handler(|url, _features| {
+            if is_allowed_auth_or_xbox_popup(&url) {
+                NewWindowResponse::Allow
+            } else {
+                NewWindowResponse::Deny
+            }
+        })
+        .build(&window)
+        .expect("No se pudo inicializar WebView2");
+
+    let mut net_controller = webview_net::attach_webview2_hooks(
+        &webview,
+        NetInterceptState {
+            block_telemetry: initial_config.block_telemetry,
+            bypass_ip: initial_config.resolved_bypass_ip(),
+            classic_mode: initial_config.portal_mode == PortalMode::ClassicBetterXcloud,
+        },
+    )
+    .expect("No se pudieron registrar los hooks nativos de WebView2");
+
+    // Declared AFTER `net_controller` on purpose: Rust drops locals in reverse
+    // declaration order, so the gamepad thread stops before the shared buffer
+    // owned by `net_controller` is released.
+    let gp_shm = net_controller
+        .gamepad_shm_ptr()
+        .map(|ptr| unsafe { gamepad::GamepadShmView::from_raw(ptr) });
+    let gp_proxy = proxy.clone();
+    let gamepad_bridge = gamepad::GamepadBridge::start(window.hwnd(), gp_shm, move |msg| {
+        let _ = gp_proxy.send_event(UserEvent::GamepadMsg(msg));
+    });
+
+    let scripts_dir = config::scripts_dir();
+    let bx_status = bx_updater::get_status(&scripts_dir);
+    let bx_cached_raw = bx_updater::load_cached_script(&scripts_dir);
+
+    let initial_bundle = build_document_bundle(&initial_config, bx_cached_raw.as_deref());
+    let initial_url = initial_config.target_url();
+    let startup_proxy = proxy.clone();
+    net_controller.set_document_bundle_then(
+        &initial_bundle,
+        Some(Box::new(move || {
+            let _ = startup_proxy.send_event(UserEvent::NavigateTarget(initial_url));
+        })),
+    );
+
+    let mut state = AppState {
+        config: initial_config,
+        bx_status,
+        bx_cached_raw,
+        discovered_regions: Vec::new(),
+        last_memory: MemorySnapshot::default(),
+        is_fullscreen: false,
+        is_streaming: false,
+        is_window_visible: true,
+        is_webview_suspended: false,
+        ping_in_flight: false,
+        trim_in_flight: false,
+    };
+
+    if state.config.portal_mode == PortalMode::ClassicBetterXcloud && !state.bx_status.installed {
+        spawn_bx_update(&mut state, &webview, proxy.clone());
+    }
+
+    let app_tray = AppTray::new().ok();
+    let tray_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        let _ = tray_proxy.send_event(UserEvent::TrayMenu(event.id));
+    })));
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                gamepad_bridge.shutdown();
+                win_opt::set_prevent_sleep(false);
+                *control_flow = ControlFlow::Exit;
+            }
+            // Suspend WebView2 while minimized to save CPU/RAM at idle, but
+            // never while streaming, and resume it when the window is restored.
+            // Note: tao 0.38 `Window::is_minimized` returns `bool` directly.
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                let minimized = window.is_minimized();
+                if minimized {
+                    if !state.is_streaming && !state.is_webview_suspended {
+                        state.is_webview_suspended = true;
+                        net_controller.try_suspend();
+                        spawn_memory_trim(&mut state, proxy.clone(), false);
+                    }
+                } else if state.is_webview_suspended {
+                    state.is_webview_suspended = false;
+                    net_controller.resume();
+                }
+            }
+            // Focus loss is only a memory hint; do not suspend on it.
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                if !focused && !state.is_streaming {
+                    net_controller.set_low_memory_mode(true);
+                } else if focused {
+                    net_controller.set_low_memory_mode(!state.is_streaming);
+                }
+            }
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::GamepadMsg(msg) => {
+                    net_controller.post_web_message(&msg.to_wire_message());
+                }
+                UserEvent::NavigateTarget(url) => {
+                    let _ = webview.load_url(&url);
+                }
+                UserEvent::ReloadPage => {
+                    let _ = webview.evaluate_script("location.reload();");
+                }
+                UserEvent::Ipc(raw) => {
+                    let Ok(req) = serde_json::from_str::<IpcRequest>(&raw) else {
+                        return;
+                    };
+                    match req {
+                        IpcRequest::Ready => {
+                            if state.is_streaming {
+                                state.is_streaming = false;
+                                win_opt::set_prevent_sleep(false);
+                                window.set_title(DEFAULT_WINDOW_TITLE);
+                                gamepad_bridge.set_streaming(false);
+                                gamepad_bridge.stop_all_rumble();
+                                net_controller.set_low_memory_mode(true);
+                            }
+                            net_controller.post_gamepad_shared_buffer();
+                            gamepad_bridge.resync_all();
+                            send_host_event(&webview, &state.sync_event());
+                            spawn_memory_measure(proxy.clone());
+                        }
+                        IpcRequest::GetState => {
+                            send_host_event(&webview, &state.sync_event());
+                            spawn_memory_measure(proxy.clone());
+                        }
+                        IpcRequest::UpdateConfig { config, reload } => {
+                            apply_config_update(
+                                &mut state,
+                                config,
+                                if reload {
+                                    PostConfigAction::Reload
+                                } else {
+                                    PostConfigAction::None
+                                },
+                                &webview,
+                                &mut net_controller,
+                                &proxy,
+                            );
+                            if !state.config.enable_vibration {
+                                gamepad_bridge.stop_all_rumble();
+                            }
+                        }
+                        IpcRequest::PingRegions => {
+                            if !state.ping_in_flight {
+                                state.ping_in_flight = true;
+                                let ping_proxy = proxy.clone();
+                                std::thread::spawn(move || {
+                                    let results = regions::ping_all_regions(1200);
+                                    let _ = ping_proxy.send_event(UserEvent::PingDone(results));
+                                });
+                            }
+                        }
+                        IpcRequest::UpdateBetterXcloud => {
+                            spawn_bx_update(&mut state, &webview, proxy.clone());
+                        }
+                        IpcRequest::ToggleFullscreen => {
+                            toggle_fullscreen(&mut state, &window, &webview);
+                        }
+                        IpcRequest::TrimMemory => {
+                            spawn_memory_trim(&mut state, proxy.clone(), true);
+                        }
+                        IpcRequest::GetMemoryStats => {
+                            spawn_memory_measure(proxy.clone());
+                        }
+                        IpcRequest::Reload => {
+                            let _ = webview.evaluate_script("location.reload();");
+                        }
+                        IpcRequest::Navigate { url } => {
+                            if is_allowed_navigation_url(&url) {
+                                let _ = webview.load_url(&url);
+                            } else {
+                                send_toast(&webview, "warn", "URL bloqueada por seguridad");
+                            }
+                        }
+                        IpcRequest::SaveScreenshot { name, data_base64 } => {
+                            if data_base64.len() > MAX_SCREENSHOT_B64_BYTES {
+                                send_toast(
+                                    &webview,
+                                    "warn",
+                                    "Captura rechazada: excede el límite de 32 MB",
+                                );
+                                return;
+                            }
+                            match ipc::decode_base64(&data_base64) {
+                                Ok(bytes) if !bytes.is_empty() => {
+                                    let path = sanitize_screenshot_path(name.as_deref());
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    match std::fs::write(&path, bytes) {
+                                        Ok(()) => send_toast(
+                                            &webview,
+                                            "info",
+                                            format!("Captura guardada: {}", path.display()),
+                                        ),
+                                        Err(err) => send_toast(
+                                            &webview,
+                                            "error",
+                                            format!("Error al guardar captura: {err}"),
+                                        ),
+                                    }
+                                }
+                                Ok(_) => send_toast(&webview, "warn", "Captura vacía"),
+                                Err(err) => send_toast(
+                                    &webview,
+                                    "error",
+                                    format!("Captura inválida: {err}"),
+                                ),
+                            }
+                        }
+                        IpcRequest::DiscoveredRegions { regions } => {
+                            state.discovered_regions = regions;
+                            send_host_event(&webview, &state.sync_event());
+                        }
+                        IpcRequest::StreamStateChanged {
+                            active,
+                            title,
+                            mode,
+                        } => {
+                            state.is_streaming = active;
+                            net_controller.set_low_memory_mode(!active);
+                            win_opt::set_prevent_sleep(active && state.config.prevent_sleep);
+                            gamepad_bridge.set_streaming(active);
+                            if !active {
+                                gamepad_bridge.stop_all_rumble();
+                            }
+                            let next_title = if !active {
+                                DEFAULT_WINDOW_TITLE.to_string()
+                            } else if let Some(game) =
+                                title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                format!("XCloud-RS — {game}")
+                            } else if mode.as_deref() == Some("remote_play") {
+                                "XCloud-RS — Remote Play".to_string()
+                            } else {
+                                "XCloud-RS — Jugando en la nube".to_string()
+                            };
+                            window.set_title(&next_title);
+                            if !active {
+                                spawn_memory_trim(&mut state, proxy.clone(), false);
+                            }
+                        }
+                        IpcRequest::BxNotification { level, message } => {
+                            send_toast(&webview, &level, message);
+                        }
+                        IpcRequest::GamepadRumble {
+                            index,
+                            strong,
+                            weak,
+                            duration_ms,
+                            start_delay_ms,
+                        } => {
+                            if state.config.enable_vibration {
+                                gamepad_bridge.set_rumble(
+                                    index,
+                                    strong,
+                                    weak,
+                                    duration_ms,
+                                    start_delay_ms,
+                                );
+                            } else {
+                                gamepad_bridge.stop_all_rumble();
+                            }
+                        }
+                        IpcRequest::CloseApp => {
+                            gamepad_bridge.shutdown();
+                            win_opt::set_prevent_sleep(false);
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                }
+                UserEvent::TrayMenu(menu_id) => {
+                    let Some(action) = app_tray
+                        .as_ref()
+                        .and_then(|tray| tray.match_menu_id(&menu_id))
+                    else {
+                        return;
+                    };
+                    match action {
+                        TrayAction::ToggleWindow => {
+                            state.is_window_visible = !state.is_window_visible;
+                            window.set_visible(state.is_window_visible);
+                            if state.is_window_visible {
+                                net_controller.resume();
+                                state.is_webview_suspended = false;
+                                window.set_focus();
+                            } else if !state.is_streaming {
+                                net_controller.try_suspend();
+                                state.is_webview_suspended = true;
+                                spawn_memory_trim(&mut state, proxy.clone(), false);
+                            }
+                        }
+                        TrayAction::TogglePanel => {
+                            if !state.is_window_visible {
+                                state.is_window_visible = true;
+                                window.set_visible(true);
+                                net_controller.resume();
+                                state.is_webview_suspended = false;
+                                window.set_focus();
+                            }
+                            send_host_event(&webview, &HostEvent::TogglePanel);
+                        }
+                        TrayAction::SwitchToPlayXbox => {
+                            let mut next = state.config.clone();
+                            next.portal_mode = PortalMode::PlayXbox;
+                            apply_config_update(
+                                &mut state,
+                                next,
+                                PostConfigAction::NavigateTarget,
+                                &webview,
+                                &mut net_controller,
+                                &proxy,
+                            );
+                        }
+                        TrayAction::SwitchToClassicBx => {
+                            let mut next = state.config.clone();
+                            next.portal_mode = PortalMode::ClassicBetterXcloud;
+                            apply_config_update(
+                                &mut state,
+                                next,
+                                PostConfigAction::NavigateTarget,
+                                &webview,
+                                &mut net_controller,
+                                &proxy,
+                            );
+                        }
+                        TrayAction::ToggleFullscreen => {
+                            toggle_fullscreen(&mut state, &window, &webview);
+                        }
+                        TrayAction::TrimMemory => {
+                            spawn_memory_trim(&mut state, proxy.clone(), false);
+                        }
+                        TrayAction::Reload => {
+                            let _ = webview.evaluate_script("location.reload();");
+                        }
+                        TrayAction::Quit => {
+                            gamepad_bridge.shutdown();
+                            win_opt::set_prevent_sleep(false);
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                }
+                UserEvent::PingDone(results) => {
+                    state.ping_in_flight = false;
+                    send_host_event(&webview, &HostEvent::PingResults { results });
+                }
+                UserEvent::BxUpdateDone(result) => match result {
+                    Ok(status) => {
+                        state.bx_status = status;
+                        state.bx_cached_raw =
+                            bx_updater::load_cached_script(&config::scripts_dir());
+                        let bundle =
+                            build_document_bundle(&state.config, state.bx_cached_raw.as_deref());
+
+                        let ver = state
+                            .bx_status
+                            .version
+                            .as_deref()
+                            .unwrap_or("latest")
+                            .to_string();
+
+                        let reload_proxy = proxy.clone();
+                        let on_done: Option<Box<dyn FnOnce()>> =
+                            if state.config.portal_mode == PortalMode::ClassicBetterXcloud {
+                                Some(Box::new(move || {
+                                    let _ = reload_proxy.send_event(UserEvent::ReloadPage);
+                                }))
+                            } else {
+                                None
+                            };
+                        net_controller.set_document_bundle_then(&bundle, on_done);
+
+                        send_host_event(
+                            &webview,
+                            &HostEvent::BxStatus {
+                                status: state.bx_status.clone(),
+                            },
+                        );
+                        send_toast(&webview, "info", format!("Better xCloud {ver} listo"));
+                    }
+                    Err(err) => {
+                        state.bx_status.updating = false;
+                        state.bx_status.last_error = Some(err.clone());
+                        send_host_event(
+                            &webview,
+                            &HostEvent::BxStatus {
+                                status: state.bx_status.clone(),
+                            },
+                        );
+                        send_toast(&webview, "error", err);
+                    }
+                },
+                UserEvent::MemoryMeasured(memory) => {
+                    state.last_memory = memory.clone();
+                    send_host_event(&webview, &HostEvent::MemoryStats { memory });
+                }
+                UserEvent::TrimDone {
+                    trimmed_root,
+                    memory,
+                    notify,
+                } => {
+                    state.trim_in_flight = false;
+                    state.last_memory = memory.clone();
+                    send_host_event(&webview, &HostEvent::MemoryStats { memory });
+                    if notify {
+                        let msg = if trimmed_root {
+                            format!(
+                                "RAM optimizada · uso actual: {:.0} MB",
+                                state.last_memory.total_mb
+                            )
+                        } else {
+                            "Se intentó liberar RAM del árbol de procesos".to_string()
+                        };
+                        send_toast(&webview, "info", msg);
+                    }
+                }
+            },
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_allowlist_rejects_backslash_and_spoofed_domains() {
+        assert!(!is_allowed_auth_or_xbox_popup(
+            r"https://evil.com\@xbox.com/x"
+        ));
+        assert!(!is_allowed_navigation_url(
+            r"https://evil.com\@play.xbox.com/es-ES/play"
+        ));
+        assert!(!is_allowed_auth_or_xbox_popup(
+            "https://evil-xbox.com/login"
+        ));
+        assert!(!is_allowed_navigation_url("javascript:alert(1)"));
+        assert!(!is_allowed_navigation_url(
+            "http://play.xbox.com/es-ES/play"
+        ));
+
+        assert!(is_allowed_auth_or_xbox_popup("about:blank"));
+        assert!(is_allowed_auth_or_xbox_popup(
+            "https://login.live.com/oauth20_authorize.srf"
+        ));
+        assert!(is_allowed_navigation_url(
+            "https://play.xbox.com/es-ES/play"
+        ));
+        assert!(is_allowed_navigation_url("https://www.xbox.com/es-ES/play"));
+    }
+
+    #[test]
+    fn ipc_origin_allows_only_https_xbox_portals() {
+        assert!(is_allowed_ipc_origin("https://play.xbox.com/es-ES/play"));
+        assert!(is_allowed_ipc_origin("https://www.xbox.com/en-US/play"));
+        assert!(!is_allowed_ipc_origin("https://login.live.com/oauth20"));
+        assert!(!is_allowed_ipc_origin("https://evil.com/play"));
+        assert!(!is_allowed_ipc_origin(r"https://evil.com\@play.xbox.com/"));
+        assert!(!is_allowed_ipc_origin("http://play.xbox.com/es-ES/play"));
+    }
+
+    #[test]
+    fn screenshot_path_strips_traversal() {
+        let path = sanitize_screenshot_path(Some("../../evil/name?.png"));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(!name.contains('/'));
+        assert!(!name.contains('\\'));
+        assert!(name.ends_with(".png"));
+    }
+}

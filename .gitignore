@@ -1,0 +1,21 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Debug symbols and logs
+*.pdb
+*.log
+
+# Local tooling
+.vscode/
+.idea/
+*.swp
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local runtime data (never part of the repository)
+*.user
+*.bak

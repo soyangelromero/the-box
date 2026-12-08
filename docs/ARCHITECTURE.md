@@ -1,0 +1,159 @@
+# Architecture
+
+This document describes how XCloud-RS is put together, where the important code lives, and how data flows between the native host and the injected web layers.
+
+## High-level overview
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                         xcloud-rs.exe (Rust)                       │
+│                                                                    │
+│  tao event loop ──► wry WebView2 ──► Xbox web portal               │
+│       │                  │                                         │
+│       │                  ├─ document-start script bundle           │
+│       │                  ├─ WebResourceRequested hook              │
+│       │                  └─ shared gamepad buffer                  │
+│       │                                                            │
+│       ├─ tray icon / menu                                          │
+│       ├─ XInput polling thread ──► shared memory ──► getGamepads() │
+│       ├─ region latency probe (TCP :443)                           │
+│       ├─ Better xCloud updater (GitHub Releases)                   │
+│       └─ Win32 helpers (priority, sleep, working set, process tree)│
+└────────────────────────────────────────────────────────────────────┘
+```
+
+The native host owns the window, configuration and operating-system integration. The web portal is responsible for authentication, the catalogue and the streaming session; XCloud-RS only intercepts the requests and media hooks it needs to improve.
+
+## Source map
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | Application entry point, `tao` event loop, state machine, IPC dispatch, configuration updates, title/prevent-sleep handling. |
+| `src/config.rs` | `serde` configuration model, defaults, path helpers, UTF-8 BOM tolerant loading, validation/sanitisation of locales and custom IPs. |
+| `src/ipc.rs` | IPC request/host-event types, JSON (de)serialisation helpers, the document-start configuration bootstrap script, base64 decoding for screenshots. |
+| `src/webview_net.rs` | WebView2 hooks: network interception, header injection, telemetry blocking, cookie cleanup, shared-buffer creation, document-start script registration, Chromium flags. |
+| `src/gamepad.rs` | XInput polling thread, W3C Standard Gamepad mapping, vibration, focus handling, atomic shared-memory writer. |
+| `src/regions.rs` | Static lists of bypass servers and Azure streaming regions, DNS resolution and parallel TCP latency probing. |
+| `src/bx_updater.rs` | Better xCloud release discovery, download, atomic cache writes and WebView wrapper. |
+| `src/tray.rs` | System tray icon (generated at runtime) and context menu actions. |
+| `src/win_opt.rs` | Process priority, `SetThreadExecutionState`, process-tree memory measurement and working-set trimming. |
+| `assets/js/bx_bridge.js` | Classic-mode document-start bridge: opt-out redirect, Better xCloud flags and settings sync. |
+| `assets/js/xcloud_core.js` | Dual-mode network/WebRTC engine: fetch/XHR hooks, region bypass, play/configuration/ICE patches, Remote Play API, gamepad bridge. |
+| `assets/js/overlay_ui.js` | Closed-shadow-DOM control panel, streaming pill, statistics HUD and toasts. |
+
+## Startup sequence
+
+1. `main()` loads `config.json` (falling back to defaults on error) and applies the process priority.
+2. `tao` creates the window and `wry` creates the WebView2 instance with the Chromium arguments from `webview_net::build_chromium_args`.
+3. `webview_net::attach_webview2_hooks` registers the `WebResourceRequested` and `PermissionRequested` handlers, creates the 256-byte shared gamepad buffer and clears any stale `territory` cookie.
+4. The XInput thread starts with a raw view of the shared buffer.
+5. The document-start bundle is registered with `AddScriptToExecuteOnDocumentCreated`. Only after registration succeeds does the host navigate to the configured portal URL.
+6. On every new document the portal calls `sendIpc({ cmd: "ready" })`; the host re-publishes the shared buffer, resynchronises gamepads and sends the current state.
+
+The document-start bundle order is significant:
+
+```
+config bootstrap → bx_bridge.js → xcloud_core.js → (Better xCloud) → overlay_ui.js
+```
+
+`xcloud_core.js` captures the native `fetch`, `XMLHttpRequest` and `RTCPeerConnection` before Better xCloud is injected, so the classic mode can still delegate to Better xCloud without losing the passive observers used by the stats HUD and the streaming pill.
+
+## Portal modes
+
+| Mode | URL | Behaviour |
+| --- | --- | --- |
+| `play_xbox` | `https://play.xbox.com/<locale>` | XCloud-RS injects only `bx_bridge`, `xcloud_core` and `overlay_ui`. |
+| `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The cached Better xCloud userscript is appended to the bundle. `bx_bridge` redirects away from `play.xbox.com` with a loop guard and mirrors the Rust configuration into `localStorage.BetterXcloud`. |
+
+When Better xCloud is active, `xcloud_core` keeps its passive observers (peer-connection state, region discovery, token capture) but returns pristine WebRTC objects and delegates network calls to the native implementations managed by Better xCloud.
+
+## Network interception
+
+`WebResourceRequested` is registered for the following filters:
+
+- `play.xbox.com` documents and fetches;
+- `www.xbox.com/*/play` documents and fetches;
+- `gssv-play-prod.xboxlive.com` `POST /v2/login/user` and `POST /v1/offerings/user` (including subdomains, excluding `xhome.*`);
+- `emerald.xboxservices.com/*`;
+- every telemetry host, exact and subdomain.
+
+For each request the handler can:
+
+1. **Block telemetry** with a JSON body. `arc.msn.com` is treated specially: blocking the Iris advertising selection breaks the home layout on `play.xbox.com`, so the request is only blocked in classic mode, where the old UI and Better xCloud tolerate it. `X-Forwarded-For`/`Forwarded` always overwrite existing values so a proxy-provided header cannot leak the real client IP.
+2. **Inject `X-Forwarded-For`** on `play.xbox.com` documents and on the GSSV auth/offerings endpoints. `emerald` additionally receives the RFC 7239 `Forwarded` header.
+3. **Append the `OculusBrowser VR` token** to the `User-Agent` in classic mode, which tells the portal to use the desktop VR/controller layout expected by Better xCloud.
+
+The `territory` cookie is cleared before the first navigation and whenever the configuration changes, because `play.xbox.com` prefers that cookie over the IP-derived territory. A stale value would keep the catalogue pinned to an old region.
+
+## JavaScript layers
+
+### `xcloud_core.js`
+
+- **Fetch hook** — clones `Request` objects safely, captures GSSV tokens passively, forwards the bypass header where the native layer cannot, retries the Remote Play `GET /state` request while the console is waking (`WNSError` / `WaitingForServerToRegister`), and delegates to `nativeFetch` once Better xCloud owns the session.
+- **XHR hook** — passive token capture and optional telemetry simulation in classic mode.
+- **Play optimizer** — rewrites the body of `/sessions/cloud/play` and `/sessions/home/play` to apply the requested resolution, locale and device information.
+- **Configuration patch** — merges vibration, native mouse/keyboard and touch settings into `clientStreamingConfigOverrides`.
+- **ICE patch** — optionally prefers IPv6 candidates and injects console host candidates for Remote Play. When neither feature applies, the response is returned untouched.
+- **Peer-connection wrapper** — patches local/remote SDP for bitrate and codec profile, records live connections for the stats HUD, and reports stream state to the host.
+- **Remote Play API** — `window.__XCLOUD_RS_REMOTE_PLAY__` exposes `findGssvToken`, `listConsoles` and `launchConsole` to the panel.
+- **Gamepad bridge** — replaces `navigator.getGamepads()` with a reader of the native shared buffer, emitting `gamepadconnected`/`gamepaddisconnected` and implementing `vibrationActuator.playEffect("dual-rumble")` over IPC.
+
+### `overlay_ui.js`
+
+Runs in a closed shadow root so portal CSS cannot affect it. It registers the host event callback immediately and buffers events until `document.body` exists. The HUD interval is created only while the HUD is visible; otherwise the panel is entirely event-driven.
+
+### `bx_bridge.js`
+
+Only runs in classic mode on `www.xbox.com` and `play.xbox.com`. It:
+
+- redirects `play.xbox.com` to the classic portal with a session-storage loop guard (except for Remote Play/launch routes);
+- pre-seeds `window.BX_FLAGS`;
+- mirrors the Rust configuration into `localStorage.BetterXcloud` using the uppercase region keys expected by Better xCloud;
+- intentionally does **not** install `window.AppInterface`, so Better xCloud runs in native Windows desktop mode.
+
+## Gamepad shared memory
+
+The host creates a 256-byte WebView2 shared buffer and posts it to the document with `PostSharedBufferToScript` (read-only). Each of the four XInput slots owns 16 `u32` words:
+
+| Word | Contents |
+| --- | --- |
+| `+0` | `seq` — odd while a write is in progress |
+| `+1` | `connected` (`0`/`1`) |
+| `+2` | `buttons_mask` (W3C Standard Gamepad bit layout) |
+| `+3` | left trigger (`f32` bits) |
+| `+4` | right trigger (`f32` bits) |
+| `+5` | left stick X (`f32` bits) |
+| `+6` | left stick Y (`f32` bits) |
+| `+7` | right stick X (`f32` bits) |
+| `+8` | right stick Y (`f32` bits) |
+| `+9` | `change_counter` |
+
+Writers use a seqlock: the sequence becomes odd, the fields are stored with relaxed ordering, then the sequence is published even. Readers retry if the sequence is odd or changed between the two reads. No IPC, `ExecuteScript` or JSON serialisation is involved while a controller is being used.
+
+The polling interval is adaptive: 8 ms during active input, 16 ms when idle and 250 ms when no controller is connected. Snapshots are compared through a quantised key, so a resting pad emits nothing.
+
+## IPC
+
+The web layer talks to Rust through `window.ipc.postMessage(JSON)`. Requests are deserialised into `ipc::IpcRequest`; only messages from `play.xbox.com` and `www.xbox.com` are accepted. Host-to-web events are sent with `HostEvent` and serialised by `host_event_to_js`.
+
+| Direction | Examples |
+| --- | --- |
+| Web → host | `ready`, `get_state`, `update_config`, `ping_regions`, `stream_state_changed`, `gamepad_rumble`, `trim_memory`, `save_screenshot`, `discovered_regions` |
+| Host → web | `state_sync`, `ping_results`, `memory_stats`, `bx_status`, `toast`, `toggle_panel` (gamepad connect/disconnect uses a lightweight WebView2 string message) |
+
+The document-start bootstrap is a small inline script that assigns `window.__XCLOUD_RS_CONFIG__`; it is regenerated on every configuration change.
+
+## Testing
+
+- **Rust**: unit tests cover URL/IPC validation, config round-trips and BOM handling, region catalogs, header formatting, host matching and memory snapshots. Run `cargo test`.
+- **Static analysis**: `cargo clippy --all-targets -- -D warnings` is expected to stay clean.
+- **JavaScript**: `node --check` validates syntax; the network and gamepad hooks are pure ES2020 with no DOM dependency outside the page guards.
+- **Manual**: the panel exposes a WebRTC HUD and a memory tab; the release binary can be driven through the WebView2 DevTools protocol for end-to-end checks during development.
+
+## Design constraints
+
+- Keep the native core free of JavaScript evaluation in hot paths; prefer shared memory and one-shot messages.
+- Never suspend WebView2 while a stream is active.
+- Never log or persist Microsoft tokens; the WebView2 profile is the only place where session material lives.
+- Treat every web response as untrusted input: validate JSON shapes before mutating them.
+- Keep optional features best-effort: a failing telemetry block, cookie deletion or memory trim must never crash or block the stream.
