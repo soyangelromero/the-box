@@ -1,5 +1,5 @@
 /*
- * xcloud-rs · bx_bridge.js
+ * the-box · bx_bridge.js
  * Document-start bridge for "classic_better_xcloud" portal mode.
  *
  * - Guards top-level window only.
@@ -23,18 +23,18 @@
   }
   if (HOST !== 'play.xbox.com' && HOST !== 'www.xbox.com') return;
 
-  if (window.__XCLOUD_RS_BX_BRIDGE_INSTALLED__) return;
-  window.__XCLOUD_RS_BX_BRIDGE_INSTALLED__ = true;
+  if (window.__THE_BOX_BX_BRIDGE_INSTALLED__) return;
+  window.__THE_BOX_BX_BRIDGE_INSTALLED__ = true;
 
-  var initialCfg = window.__XCLOUD_RS_CONFIG__;
+  var initialCfg = window.__THE_BOX_CONFIG__;
   var hasConfig = !!(initialCfg && typeof initialCfg === 'object');
   if (!hasConfig) {
     initialCfg = {};
-    window.__XCLOUD_RS_CONFIG__ = initialCfg;
+    window.__THE_BOX_CONFIG__ = initialCfg;
   }
 
   function getCfg() {
-    var c = window.__XCLOUD_RS_CONFIG__;
+    var c = window.__THE_BOX_CONFIG__;
     return c && typeof c === 'object' ? c : initialCfg;
   }
 
@@ -64,7 +64,7 @@
     pathname.indexOf('/consoles/launch/') === -1 &&
     pathname.indexOf('/launch/') === -1
   ) {
-    var STORAGE_KEY = '__xcloud_rs_optout';
+    var STORAGE_KEY = '__the_box_optout';
     var guard = null;
     try {
       guard = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');

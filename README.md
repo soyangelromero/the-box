@@ -1,8 +1,8 @@
-# XCloud-RS
+# The Box
 
 A lightweight Windows desktop client for **Xbox Cloud Gaming** (`play.xbox.com`) and **Xbox Remote Play**, written in **Rust** with a native **WebView2** front end.
 
-XCloud-RS focuses on low overhead, fast startup and a small memory footprint while adding practical features that the web portal does not expose: a region selector for the 19 Xbox streaming regions, a Better xCloud integration mode, native XInput support with rumble, and a compact in-app control panel.
+The Box focuses on low overhead, fast startup and a small memory footprint while adding practical features that the web portal does not expose: a region selector for the 19 Xbox streaming regions, a Better xCloud integration mode, native XInput support with rumble, and a compact in-app control panel.
 
 > **Disclaimer:** This is an unofficial, community project. It is not affiliated with, endorsed by, or supported by Microsoft or Xbox. Use it at your own risk and make sure it complies with the Microsoft Services Agreement in your region.
 
@@ -56,8 +56,8 @@ The application only targets Windows. The Rust code uses Win32 APIs directly for
 
 ```powershell
 # Clone the repository
-git clone https://github.com/soyangelromero/xcloud-rs.git
-cd xcloud-rs
+git clone https://github.com/soyangelromero/the-box.git
+cd the-box
 
 # Run the unit tests
 cargo test
@@ -69,13 +69,13 @@ cargo build --release
 The executable is written to:
 
 ```
-target\release\xcloud-rs.exe
+target\release\the-box.exe
 ```
 
 Run it directly:
 
 ```powershell
-.\target\release\xcloud-rs.exe
+.\target\release\the-box.exe
 ```
 
 For development builds, WebView2 developer tools are enabled automatically:
@@ -88,7 +88,7 @@ cargo run
 
 ## Usage
 
-1. Start `xcloud-rs.exe`.
+1. Start `the-box.exe`.
 2. Sign in with the Microsoft account that owns your Game Pass subscription.
 3. Choose the portal mode from the in-app panel (`F9`) or the tray menu:
    - **`play.xbox.com`** for the modern portal.
@@ -114,24 +114,26 @@ The tray icon exposes the same actions without focusing the window: show/hide, s
 
 ## Configuration and data paths
 
-XCloud-RS keeps everything under `%LOCALAPPDATA%\xcloud-rs`:
+The Box keeps everything under `%LOCALAPPDATA%\the-box`:
 
 | Path | Purpose |
 | --- | --- |
 | `config.json` | User settings (portal mode, bypass country, preferred region, resolution, etc.) |
 | `webview2\` | Dedicated WebView2 profile: cookies, local storage and login session |
 | `scripts\` | Cached Better xCloud userscript and metadata |
-| `%USERPROFILE%\Pictures\XCloud-RS` | Screenshots saved from the panel |
+| `%USERPROFILE%\Pictures\The Box` | Screenshots saved from the panel |
 
 The `webview2` directory contains Microsoft authentication cookies. Treat it as sensitive data and never commit or share it.
 
 If `config.json` is missing or invalid, the application falls back to safe defaults. A UTF-8 BOM is tolerated. Every key is documented in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
+On the first launch after the project rename, The Box moves the previous data directory to `%LOCALAPPDATA%\the-box`, preserving the configuration, login session and cached Better xCloud script. Close any older build before launching it so the WebView2 profile is not locked.
+
 ---
 
 ## Region bypass
 
-Xbox decides the available catalogue and streaming regions from the client IP. XCloud-RS injects an `X-Forwarded-For` (and, where required, an RFC 7239 `Forwarded`) header into the requests that matter:
+Xbox decides the available catalogue and streaming regions from the client IP. The Box injects an `X-Forwarded-For` (and, where required, an RFC 7239 `Forwarded`) header into the requests that matter:
 
 - the `play.xbox.com` document request, so the server-rendered territory matches the selected country;
 - `emerald.xboxservices.com` (the experimentation/territory service);
@@ -145,11 +147,11 @@ The available bypass servers mirror Better xCloud (`US`, `BR`, `JP`, `KR`, `PL`)
 
 ## How it works
 
-XCloud-RS is deliberately split into a small native core and thin JavaScript layers injected at document start:
+The Box is deliberately split into a small native core and thin JavaScript layers injected at document start:
 
 - **Rust host** — window, WebView2, tray, configuration, region latency probing, Better xCloud updater, XInput bridge, process/memory optimisation.
 - **`bx_bridge.js`** — classic-mode bridge: opt-out redirect, Better xCloud flags and configuration synchronisation.
-- **`xcloud_core.js`** — network/WebRTC engine: fetch and XHR hooks, region selection, play/configuration/ICE patches, Remote Play API and the gamepad bridge.
+- **`the_box_core.js`** — network/WebRTC engine: fetch and XHR hooks, region selection, play/configuration/ICE patches, Remote Play API and the gamepad bridge.
 - **`overlay_ui.js`** — closed-shadow-DOM control panel, micro-pill, statistics HUD and toasts.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, data flow and the shared-memory gamepad protocol.
@@ -160,7 +162,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, data flow a
 
 - The application stores its session in a dedicated WebView2 profile under `%LOCALAPPDATA%`; it never writes tokens into the repository or the executable.
 - Known telemetry hosts are blocked before the request leaves WebView2. Microsoft's promotional channel (Iris) is allowed on `play.xbox.com` because blocking it breaks the home layout; it remains blocked in classic mode where Better xCloud handles the UI.
-- No analytics, crash reporting or update pings are sent by XCloud-RS itself. The only outbound update check is the GitHub Releases API request used to refresh Better xCloud.
+- No analytics, crash reporting or update pings are sent by The Box itself. The only outbound update check is the GitHub Releases API request used to refresh Better xCloud.
 - The app requests clipboard read permission only on `play.xbox.com` and `www.xbox.com`.
 - Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
@@ -191,7 +193,7 @@ Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-node --check assets/js/xcloud_core.js
+node --check assets/js/the_box_core.js
 node --check assets/js/overlay_ui.js
 node --check assets/js/bx_bridge.js
 ```
@@ -200,4 +202,4 @@ node --check assets/js/bx_bridge.js
 
 ## License
 
-[MIT](LICENSE) © 2026 XCloud-RS contributors.
+[MIT](LICENSE) © 2026 The Box contributors.

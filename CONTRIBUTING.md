@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for taking the time to improve XCloud-RS.
+Thanks for taking the time to improve The Box.
 
 ## Before you start
 
@@ -32,7 +32,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 node --check assets/js/bx_bridge.js
-node --check assets/js/xcloud_core.js
+node --check assets/js/the_box_core.js
 node --check assets/js/overlay_ui.js
 ```
 

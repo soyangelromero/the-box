@@ -1,5 +1,5 @@
 /*
- * xcloud-rs · overlay_ui.js
+ * the-box · overlay_ui.js
  * Closed-Shadow-DOM control panel, micro-pill, stats HUD and toasts.
  *
  * Runs at document-start in the top frame only. Registers the Rust host
@@ -20,8 +20,8 @@
     HOST = '';
   }
   if (HOST !== 'play.xbox.com' && HOST !== 'www.xbox.com') return;
-  if (window.__XCLOUD_RS_OVERLAY_INSTALLED__) return;
-  window.__XCLOUD_RS_OVERLAY_INSTALLED__ = true;
+  if (window.__THE_BOX_OVERLAY_INSTALLED__) return;
+  window.__THE_BOX_OVERLAY_INSTALLED__ = true;
 
   /* ------------------------------------------------------------------ *
    * Config defaults (mirrors the Rust AppConfig contract)               *
@@ -84,7 +84,7 @@
 
   function syncRuntimeConfig(cfg, bypassIp) {
     var merged = assign({}, cfg || {}, { bypass_ip: bypassIp !== undefined ? bypassIp : state.bypassIp || null });
-    window.__XCLOUD_RS_CONFIG__ = merged;
+    window.__THE_BOX_CONFIG__ = merged;
   }
 
   function clone(obj) {
@@ -109,7 +109,7 @@
   }
 
   function injectedConfig() {
-    var c = window.__XCLOUD_RS_CONFIG__;
+    var c = window.__THE_BOX_CONFIG__;
     return c && typeof c === 'object' ? c : {};
   }
 
@@ -281,7 +281,7 @@
     }
   }
 
-  window.__XCLOUD_RS_ON_HOST__ = function (ev) {
+  window.__THE_BOX_ON_HOST__ = function (ev) {
     if (!mounted) {
       buffer.push(ev);
       return;
@@ -569,7 +569,7 @@
   }
 
   function hudTick() {
-    var getStats = window.__XCLOUD_RS_GET_STATS__;
+    var getStats = window.__THE_BOX_GET_STATS__;
     if (typeof getStats !== 'function') {
       setText('hudFps', '—');
       setText('hudBitrate', '—');
@@ -733,7 +733,7 @@
     list.textContent = '';
     list.appendChild(make('div', 'muted', 'Buscando consolas…'));
 
-    var api = window.__XCLOUD_RS_REMOTE_PLAY__;
+    var api = window.__THE_BOX_REMOTE_PLAY__;
     if (!api || typeof api.listConsoles !== 'function') {
       list.textContent = '';
       list.appendChild(make('div', 'error', 'El motor Remote Play no está disponible en esta página.'));
@@ -837,11 +837,11 @@
 
   window.addEventListener('keydown', onKeydown, true);
 
-  window.addEventListener('xcloud-rs:toggle-panel', function () {
+  window.addEventListener('the-box:toggle-panel', function () {
     togglePanel();
   });
 
-  window.addEventListener('xcloud-rs:stream-state', function (event) {
+  window.addEventListener('the-box:stream-state', function (event) {
     var active = !!(event && event.detail && event.detail.active);
     setStreamActive(active);
   });
@@ -952,11 +952,11 @@
     var wrap = document.createElement('div');
     wrap.className = 'wrap';
     wrap.innerHTML = [
-      '<div class="pill" id="pill" title="Abrir panel XCloud-RS (F9)"><span class="pill-dot"></span><span>XCloud-RS · F9</span></div>',
+      '<div class="pill" id="pill" title="Abrir panel The Box (F9)"><span class="pill-dot"></span><span>The Box · F9</span></div>',
 
-      '<div class="panel hidden" id="panel" role="dialog" aria-label="XCloud-RS">',
+      '<div class="panel hidden" id="panel" role="dialog" aria-label="The Box">',
       '  <div class="head">',
-      '    <div class="brand"><span class="logo">◉</span> XCloud-RS <span class="hint">F9</span></div>',
+      '    <div class="brand"><span class="logo">◉</span> The Box <span class="hint">F9</span></div>',
       '    <button class="icon" id="closeBtn" title="Cerrar (Esc)">✕</button>',
       '  </div>',
       '  <div class="tabs" id="tabs">',
@@ -1275,7 +1275,7 @@
       mounted = true;
 
       host = document.createElement('div');
-      host.id = '__xcloud_rs_host__';
+      host.id = '__the_box_host__';
       host.setAttribute('aria-hidden', 'false');
       host.style.cssText = HOST_CSS;
       parent.appendChild(host);

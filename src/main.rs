@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! XCloud-RS — Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client.
+//! The Box — Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client.
 //!
 //! # Structure
 //!
@@ -58,10 +58,10 @@ use crate::tray::{AppTray, TrayAction};
 use crate::webview_net::{NetInterceptState, WebViewNetController};
 
 const BX_BRIDGE_JS: &str = include_str!("../assets/js/bx_bridge.js");
-const XCLOUD_CORE_JS: &str = include_str!("../assets/js/xcloud_core.js");
+const THE_BOX_CORE_JS: &str = include_str!("../assets/js/the_box_core.js");
 const OVERLAY_UI_JS: &str = include_str!("../assets/js/overlay_ui.js");
 const MAX_SCREENSHOT_B64_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WINDOW_TITLE: &str = "XCloud-RS — Xbox Cloud Gaming & Remote Play";
+const DEFAULT_WINDOW_TITLE: &str = "The Box — Xbox Cloud Gaming & Remote Play";
 
 /// Events routed into the main `tao` event loop from IPC, tray, and worker threads.
 enum UserEvent {
@@ -120,7 +120,7 @@ fn build_document_bundle(config: &AppConfig, bx_cached_raw: Option<&str>) -> Str
     out.push('\n');
     out.push_str(BX_BRIDGE_JS);
     out.push('\n');
-    out.push_str(XCLOUD_CORE_JS);
+    out.push_str(THE_BOX_CORE_JS);
     out.push('\n');
     if include_bx {
         if let Some(raw) = bx_cached_raw {
@@ -269,7 +269,7 @@ fn sanitize_screenshot_path(name: Option<&str>) -> PathBuf {
 
     let stem = cleaned.trim_matches('.');
     let filename = if stem.is_empty() {
-        format!("xcloud-{fallback_ts}.png")
+        format!("the-box-{fallback_ts}.png")
     } else if stem.to_ascii_lowercase().ends_with(".png") {
         stem.to_string()
     } else {
@@ -382,6 +382,10 @@ fn toggle_fullscreen(state: &mut AppState, window: &tao::window::Window, webview
 }
 
 fn main() {
+    // Preserve the existing configuration, login session and cached script
+    // when upgrading from the pre-rename data directory.
+    config::migrate_legacy_data_dir();
+
     let initial_config = AppConfig::load();
     win_opt::apply_process_priority(initial_config.process_priority);
 
@@ -661,11 +665,11 @@ fn main() {
                             } else if let Some(game) =
                                 title.as_deref().map(str::trim).filter(|s| !s.is_empty())
                             {
-                                format!("XCloud-RS — {game}")
+                                format!("The Box — {game}")
                             } else if mode.as_deref() == Some("remote_play") {
-                                "XCloud-RS — Remote Play".to_string()
+                                "The Box — Remote Play".to_string()
                             } else {
-                                "XCloud-RS — Jugando en la nube".to_string()
+                                "The Box — Jugando en la nube".to_string()
                             };
                             window.set_title(&next_title);
                             if !active {

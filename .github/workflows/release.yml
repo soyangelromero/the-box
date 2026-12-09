@@ -29,5 +29,5 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/xcloud-rs.exe
+          files: target/release/the-box.exe
           generate_release_notes: true

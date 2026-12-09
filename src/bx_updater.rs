@@ -21,7 +21,7 @@ pub const SCRIPT_FILENAME: &str = "better-xcloud.user.js";
 /// Filename of the cached metadata.
 pub const META_FILENAME: &str = "better-xcloud.meta.json";
 
-const USER_AGENT: &str = "xcloud-rs/0.1";
+const USER_AGENT: &str = "the-box/0.1";
 const REQUEST_TIMEOUT_SECS: u64 = 25;
 const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 const MIN_SCRIPT_BYTES: usize = 10_000;
@@ -133,12 +133,12 @@ pub fn wrap_better_xcloud_for_webview(raw_script: &str) -> String {
         concat!(
             "(function () {{\n",
             "  if (window !== window.top) return;\n",
-            "  var config = window.__XCLOUD_RS_CONFIG__;\n",
+            "  var config = window.__THE_BOX_CONFIG__;\n",
             "  if (!config || config.portal_mode !== 'classic_better_xcloud') return;\n",
             "  if (location.hostname !== 'www.xbox.com') return;\n",
             "  var path = location.pathname;\n",
             "  if (!/^\\/(?:[^/]+\\/)?play(?:\\/|$)/i.test(path) && !/^\\/[^/]+\\/auth\\/msa(?:\\/|$)/i.test(path)) return;\n",
-            "  window.__XCLOUD_RS_BX_ACTIVE__ = true;\n",
+            "  window.__THE_BOX_BX_ACTIVE__ = true;\n",
             "  var ran = false;\n",
             "  function runBx() {{\n",
             "    if (ran || !document.documentElement) return;\n",
@@ -146,8 +146,8 @@ pub fn wrap_better_xcloud_for_webview(raw_script: &str) -> String {
             "    try {{\n",
             "{script}\n",
             "    }} catch (err) {{\n",
-            "      console.error('[xcloud-rs] Better xCloud runtime error', err);\n",
-            "      window.__XCLOUD_RS_BX_ACTIVE__ = false;\n",
+            "      console.error('[the-box] Better xCloud runtime error', err);\n",
+            "      window.__THE_BOX_BX_ACTIVE__ = false;\n",
             "    }}\n",
             "  }}\n",
             "  if (document.documentElement) {{\n",
@@ -274,7 +274,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("xcloud-rs-bx-{}-{nanos}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("the-box-bx-{}-{nanos}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -341,8 +341,8 @@ mod tests {
         assert!(wrapped.contains("location.hostname !== 'www.xbox.com'"));
         assert!(wrapped.contains("/^\\/(?:[^/]+\\/)?play(?:\\/|$)/i"));
         assert!(wrapped.contains("/^\\/[^/]+\\/auth\\/msa(?:\\/|$)/i"));
-        assert!(wrapped.contains("window.__XCLOUD_RS_BX_ACTIVE__ = true;"));
-        assert!(wrapped.contains("window.__XCLOUD_RS_BX_ACTIVE__ = false;"));
+        assert!(wrapped.contains("window.__THE_BOX_BX_ACTIVE__ = true;"));
+        assert!(wrapped.contains("window.__THE_BOX_BX_ACTIVE__ = false;"));
         assert!(wrapped.contains("document.documentElement"));
         assert!(wrapped.contains("console.log('bx');"));
     }

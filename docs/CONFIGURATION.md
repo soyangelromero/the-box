@@ -1,9 +1,9 @@
 # Configuration reference
 
-XCloud-RS stores its settings in:
+The Box stores its settings in:
 
 ```
-%LOCALAPPDATA%\xcloud-rs\config.json
+%LOCALAPPDATA%\the-box\config.json
 ```
 
 The file is created on first run. The in-app panel (`F9`) writes it automatically; manual edits are picked up on the next start. A UTF-8 BOM is tolerated, and a missing or invalid file falls back to the defaults below.
@@ -29,7 +29,7 @@ The file is created on first run. The in-app panel (`F9`) writes it automaticall
 | `block_telemetry` | boolean | `true` | Block known telemetry hosts before they leave WebView2. |
 | `show_stats_hud` | boolean | `false` | Show the WebRTC statistics HUD when a stream starts. |
 | `prevent_sleep` | boolean | `true` | Prevent the display/system from sleeping during a stream. |
-| `process_priority` | `"normal"` \| `"above_normal"` \| `"high"` | `"above_normal"` | Process priority class requested for `xcloud-rs.exe`. |
+| `process_priority` | `"normal"` \| `"above_normal"` \| `"high"` | `"above_normal"` | Process priority class requested for `the-box.exe`. |
 | `auto_update_bx` | boolean | `true` | Refresh the cached Better xCloud userscript automatically. |
 | `low_latency_flags` | boolean | `true` | Add GPU/hardware-overlay Chromium switches. Requires an app restart. |
 

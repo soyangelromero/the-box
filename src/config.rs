@@ -168,7 +168,27 @@ impl Default for AppConfig {
 pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("xcloud-rs")
+        .join("the-box")
+}
+
+/// Moves the pre-rename application data directory to [`app_data_dir`] once.
+///
+/// The move preserves the configuration, the WebView2 login session and the
+/// cached Better xCloud script. If the old directory is missing or the new one
+/// already exists, this is a no-op. Failure (for example, because an older
+/// build still holds the WebView2 profile open) is ignored: the app then starts
+/// with a fresh profile instead of refusing to launch.
+pub fn migrate_legacy_data_dir() {
+    let Some(local) = dirs::data_local_dir() else {
+        return;
+    };
+    migrate_dir(&local.join("xcloud-rs"), &app_data_dir());
+}
+
+fn migrate_dir(old: &Path, new: &Path) {
+    if !new.exists() && old.is_dir() {
+        let _ = std::fs::rename(old, new);
+    }
 }
 
 /// Folder used by WebView2 for its user data profile.
@@ -184,7 +204,7 @@ pub fn scripts_dir() -> PathBuf {
 /// Folder where screenshots are written.
 pub fn screenshots_dir() -> PathBuf {
     dirs::picture_dir()
-        .map(|p| p.join("XCloud-RS"))
+        .map(|p| p.join("The Box"))
         .unwrap_or_else(|| app_data_dir().join("screenshots"))
 }
 
@@ -296,10 +316,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "xcloud-rs-config-{}-{nanos}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("the-box-config-{}-{nanos}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -471,12 +489,33 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_data_directory_once() {
+        let dir = temp_dir();
+        let old = dir.join("xcloud-rs");
+        let new = dir.join("the-box");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config.json"), "{}").unwrap();
+
+        migrate_dir(&old, &new);
+
+        assert!(new.join("config.json").is_file());
+        assert!(!old.exists());
+
+        // A later run must leave the migrated directory untouched.
+        migrate_dir(&old, &new);
+        assert!(new.join("config.json").is_file());
+        assert!(!old.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn path_helpers_are_consistent() {
         assert_eq!(webview_data_dir(), app_data_dir().join("webview2"));
         assert_eq!(scripts_dir(), app_data_dir().join("scripts"));
         assert_eq!(config_file_path(), app_data_dir().join("config.json"));
         assert!(
-            screenshots_dir().ends_with("XCloud-RS") || screenshots_dir().ends_with("screenshots")
+            screenshots_dir().ends_with("The Box") || screenshots_dir().ends_with("screenshots")
         );
     }
 }

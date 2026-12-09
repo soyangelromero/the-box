@@ -2301,6 +2301,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "the-box"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+ "tao",
+ "tray-icon",
+ "ureq",
+ "url",
+ "webview2-com",
+ "windows",
+ "wry",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2979,22 +2995,6 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
-]
-
-[[package]]
-name = "xcloud-rs"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "serde_json",
- "tao",
- "tray-icon",
- "ureq",
- "url",
- "webview2-com",
- "windows",
- "wry",
 ]
 
 [[package]]

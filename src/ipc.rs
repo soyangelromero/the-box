@@ -182,13 +182,13 @@ pub enum HostEvent {
 }
 
 /// Serializes a [`HostEvent`] into a JavaScript statement that dispatches it to
-/// `window.__XCLOUD_RS_ON_HOST__`.
+/// `window.__THE_BOX_ON_HOST__`.
 pub fn host_event_to_js(event: &HostEvent) -> String {
     let json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
     let escaped = json
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    format!("window.__XCLOUD_RS_ON_HOST__ && window.__XCLOUD_RS_ON_HOST__({escaped});")
+    format!("window.__THE_BOX_ON_HOST__ && window.__THE_BOX_ON_HOST__({escaped});")
 }
 
 /// Builds the bootstrap script that exposes the configuration (including the
@@ -204,7 +204,7 @@ pub fn config_bootstrap_script(config: &AppConfig) -> String {
     let escaped = json
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    format!("window.__XCLOUD_RS_CONFIG__ = {escaped};")
+    format!("window.__THE_BOX_CONFIG__ = {escaped};")
 }
 
 /// Decodes a standard base64 payload, accepting an optional `data:` URL prefix
@@ -342,7 +342,7 @@ mod tests {
             message: "line\u{2028}separator\u{2029}here".to_string(),
         };
         let js = host_event_to_js(&event);
-        assert!(js.starts_with("window.__XCLOUD_RS_ON_HOST__ && window.__XCLOUD_RS_ON_HOST__("));
+        assert!(js.starts_with("window.__THE_BOX_ON_HOST__ && window.__THE_BOX_ON_HOST__("));
         assert!(js.ends_with(");"));
         assert!(!js.contains('\u{2028}'));
         assert!(!js.contains('\u{2029}'));
@@ -356,7 +356,7 @@ mod tests {
         config.bypass_country = crate::config::BypassCountry::Jp;
 
         let script = config_bootstrap_script(&config);
-        let prefix = "window.__XCLOUD_RS_CONFIG__ = ";
+        let prefix = "window.__THE_BOX_CONFIG__ = ";
         assert!(script.starts_with(prefix));
         assert!(script.ends_with(';'));
 

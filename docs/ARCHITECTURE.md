@@ -1,12 +1,12 @@
 # Architecture
 
-This document describes how XCloud-RS is put together, where the important code lives, and how data flows between the native host and the injected web layers.
+This document describes how The Box is put together, where the important code lives, and how data flows between the native host and the injected web layers.
 
 ## High-level overview
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
-│                         xcloud-rs.exe (Rust)                       │
+│                         the-box.exe (Rust)                       │
 │                                                                    │
 │  tao event loop ──► wry WebView2 ──► Xbox web portal               │
 │       │                  │                                         │
@@ -22,7 +22,7 @@ This document describes how XCloud-RS is put together, where the important code 
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-The native host owns the window, configuration and operating-system integration. The web portal is responsible for authentication, the catalogue and the streaming session; XCloud-RS only intercepts the requests and media hooks it needs to improve.
+The native host owns the window, configuration and operating-system integration. The web portal is responsible for authentication, the catalogue and the streaming session; The Box only intercepts the requests and media hooks it needs to improve.
 
 ## Source map
 
@@ -38,7 +38,7 @@ The native host owns the window, configuration and operating-system integration.
 | `src/tray.rs` | System tray icon (generated at runtime) and context menu actions. |
 | `src/win_opt.rs` | Process priority, `SetThreadExecutionState`, process-tree memory measurement and working-set trimming. |
 | `assets/js/bx_bridge.js` | Classic-mode document-start bridge: opt-out redirect, Better xCloud flags and settings sync. |
-| `assets/js/xcloud_core.js` | Dual-mode network/WebRTC engine: fetch/XHR hooks, region bypass, play/configuration/ICE patches, Remote Play API, gamepad bridge. |
+| `assets/js/the_box_core.js` | Dual-mode network/WebRTC engine: fetch/XHR hooks, region bypass, play/configuration/ICE patches, Remote Play API, gamepad bridge. |
 | `assets/js/overlay_ui.js` | Closed-shadow-DOM control panel, streaming pill, statistics HUD and toasts. |
 
 ## Startup sequence
@@ -53,19 +53,19 @@ The native host owns the window, configuration and operating-system integration.
 The document-start bundle order is significant:
 
 ```
-config bootstrap → bx_bridge.js → xcloud_core.js → (Better xCloud) → overlay_ui.js
+config bootstrap → bx_bridge.js → the_box_core.js → (Better xCloud) → overlay_ui.js
 ```
 
-`xcloud_core.js` captures the native `fetch`, `XMLHttpRequest` and `RTCPeerConnection` before Better xCloud is injected, so the classic mode can still delegate to Better xCloud without losing the passive observers used by the stats HUD and the streaming pill.
+`the_box_core.js` captures the native `fetch`, `XMLHttpRequest` and `RTCPeerConnection` before Better xCloud is injected, so the classic mode can still delegate to Better xCloud without losing the passive observers used by the stats HUD and the streaming pill.
 
 ## Portal modes
 
 | Mode | URL | Behaviour |
 | --- | --- | --- |
-| `play_xbox` | `https://play.xbox.com/<locale>` | XCloud-RS injects only `bx_bridge`, `xcloud_core` and `overlay_ui`. |
+| `play_xbox` | `https://play.xbox.com/<locale>` | The Box injects only `bx_bridge`, `the_box_core` and `overlay_ui`. |
 | `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The cached Better xCloud userscript is appended to the bundle. `bx_bridge` redirects away from `play.xbox.com` with a loop guard and mirrors the Rust configuration into `localStorage.BetterXcloud`. |
 
-When Better xCloud is active, `xcloud_core` keeps its passive observers (peer-connection state, region discovery, token capture) but returns pristine WebRTC objects and delegates network calls to the native implementations managed by Better xCloud.
+When Better xCloud is active, `the_box_core` keeps its passive observers (peer-connection state, region discovery, token capture) but returns pristine WebRTC objects and delegates network calls to the native implementations managed by Better xCloud.
 
 ## Network interception
 
@@ -87,7 +87,7 @@ The `territory` cookie is cleared before the first navigation and whenever the c
 
 ## JavaScript layers
 
-### `xcloud_core.js`
+### `the_box_core.js`
 
 - **Fetch hook** — clones `Request` objects safely, captures GSSV tokens passively, forwards the bypass header where the native layer cannot, retries the Remote Play `GET /state` request while the console is waking (`WNSError` / `WaitingForServerToRegister`), and delegates to `nativeFetch` once Better xCloud owns the session.
 - **XHR hook** — passive token capture and optional telemetry simulation in classic mode.
@@ -95,7 +95,7 @@ The `territory` cookie is cleared before the first navigation and whenever the c
 - **Configuration patch** — merges vibration, native mouse/keyboard and touch settings into `clientStreamingConfigOverrides`.
 - **ICE patch** — optionally prefers IPv6 candidates and injects console host candidates for Remote Play. When neither feature applies, the response is returned untouched.
 - **Peer-connection wrapper** — patches local/remote SDP for bitrate and codec profile, records live connections for the stats HUD, and reports stream state to the host.
-- **Remote Play API** — `window.__XCLOUD_RS_REMOTE_PLAY__` exposes `findGssvToken`, `listConsoles` and `launchConsole` to the panel.
+- **Remote Play API** — `window.__THE_BOX_REMOTE_PLAY__` exposes `findGssvToken`, `listConsoles` and `launchConsole` to the panel.
 - **Gamepad bridge** — replaces `navigator.getGamepads()` with a reader of the native shared buffer, emitting `gamepadconnected`/`gamepaddisconnected` and implementing `vibrationActuator.playEffect("dual-rumble")` over IPC.
 
 ### `overlay_ui.js`
@@ -141,7 +141,7 @@ The web layer talks to Rust through `window.ipc.postMessage(JSON)`. Requests are
 | Web → host | `ready`, `get_state`, `update_config`, `ping_regions`, `stream_state_changed`, `gamepad_rumble`, `trim_memory`, `save_screenshot`, `discovered_regions` |
 | Host → web | `state_sync`, `ping_results`, `memory_stats`, `bx_status`, `toast`, `toggle_panel` (gamepad connect/disconnect uses a lightweight WebView2 string message) |
 
-The document-start bootstrap is a small inline script that assigns `window.__XCLOUD_RS_CONFIG__`; it is regenerated on every configuration change.
+The document-start bootstrap is a small inline script that assigns `window.__THE_BOX_CONFIG__`; it is regenerated on every configuration change.
 
 ## Testing
 

@@ -99,7 +99,7 @@ impl AppTray {
         }
 
         let tray = TrayIconBuilder::new()
-            .with_tooltip("Xbox Cloud Gaming")
+            .with_tooltip("The Box")
             .with_icon(icon)
             .with_menu(Box::new(menu.clone()))
             .build()

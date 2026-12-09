@@ -241,7 +241,7 @@ impl WebViewNetController {
                 .PostSharedBufferToScript(
                     &shm.buffer,
                     COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
-                    w!(r#"{"type":"xcloud_rs_gp_shm"}"#),
+                    w!(r#"{"type":"the_box_gp_shm"}"#),
                 )
                 .is_ok()
         }

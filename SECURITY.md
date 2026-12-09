@@ -18,10 +18,10 @@ You will receive an acknowledgement as soon as possible. Please allow time for a
 
 ## Sensitive data
 
-XCloud-RS stores the Microsoft/Xbox session in a dedicated WebView2 profile:
+The Box stores the Microsoft/Xbox session in a dedicated WebView2 profile:
 
 ```
-%LOCALAPPDATA%\xcloud-rs\webview2
+%LOCALAPPDATA%\the-box\webview2
 ```
 
 That directory contains authentication cookies. Never attach it to an issue, commit it, or share it. The repository itself does not contain tokens, cookies, account identifiers or personal data.

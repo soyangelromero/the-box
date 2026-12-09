@@ -1,13 +1,13 @@
 [package]
-name = "xcloud-rs"
+name = "the-box"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client in Rust"
-authors = ["XCloud-RS contributors"]
+authors = ["The Box contributors"]
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/soyangelromero/xcloud-rs"
+repository = "https://github.com/soyangelromero/the-box"
 keywords = ["xbox", "xcloud", "remote-play", "webview2", "game-streaming"]
 categories = ["gui", "multimedia::video"]
 

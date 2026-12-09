@@ -737,7 +737,7 @@ impl GamepadBridge {
         };
 
         let handle = thread::Builder::new()
-            .name("xcloud-xinput".into())
+            .name("the-box-xinput".into())
             .spawn(move || worker.run())
             .ok();
 

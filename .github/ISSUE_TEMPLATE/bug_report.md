@@ -1,13 +1,13 @@
 ---
 name: Bug report
-about: Report a reproducible problem with XCloud-RS
+about: Report a reproducible problem with The Box
 title: "[Bug] "
 labels: bug
 ---
 
 ## Environment
 
-- XCloud-RS version / commit:
+- The Box version / commit:
 - Windows version:
 - WebView2 Runtime version:
 - Portal mode (`play_xbox` / `classic_better_xcloud`):
@@ -31,4 +31,4 @@ What you expected to happen.
 
 Paste relevant logs or screenshots **with account names, tokens and cookies removed**.
 
-> Do not attach the `%LOCALAPPDATA%\xcloud-rs\webview2` directory; it contains authentication cookies.
+> Do not attach the `%LOCALAPPDATA%\the-box\webview2` directory; it contains authentication cookies.

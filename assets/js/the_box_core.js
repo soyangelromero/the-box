@@ -1,9 +1,9 @@
 /*
- * xcloud-rs · xcloud_core.js
+ * the-box · the_box_core.js
  * Dual-mode network / WebRTC engine.
  *
  * Installs fetch / XHR / RTCPeerConnection hooks only on Xbox web hosts.
- * When Better xCloud owns the session (classic mode + __XCLOUD_RS_BX_ACTIVE__)
+ * When Better xCloud owns the session (classic mode + __THE_BOX_BX_ACTIVE__)
  * every hook passes straight through to the native implementation.
  *
  * Features:
@@ -13,7 +13,7 @@
  *  - xCloud configuration patch (vibration / native MKB)
  *  - Remote Play support (console discovery, device info, ICE injection)
  *  - RTCPeerConnection wrapper (bitrate + codec + stats)
- *  - window.__XCLOUD_RS_REMOTE_PLAY__ API
+ *  - window.__THE_BOX_REMOTE_PLAY__ API
  *  - Gamepad bridge over a WebView2 shared-memory buffer
  *
  * Layering: this file is injected at document-start, before the optional
@@ -35,17 +35,17 @@
   }
 
   if (HOST !== 'play.xbox.com' && HOST !== 'www.xbox.com') return;
-  if (window.__XCLOUD_RS_CORE_INSTALLED__) return;
-  window.__XCLOUD_RS_CORE_INSTALLED__ = true;
+  if (window.__THE_BOX_CORE_INSTALLED__) return;
+  window.__THE_BOX_CORE_INSTALLED__ = true;
 
-  var CONFIG = window.__XCLOUD_RS_CONFIG__;
+  var CONFIG = window.__THE_BOX_CONFIG__;
   if (!CONFIG || typeof CONFIG !== 'object') {
     CONFIG = {};
-    window.__XCLOUD_RS_CONFIG__ = CONFIG;
+    window.__THE_BOX_CONFIG__ = CONFIG;
   }
 
   function getCfg() {
-    var c = window.__XCLOUD_RS_CONFIG__;
+    var c = window.__THE_BOX_CONFIG__;
     return c && typeof c === 'object' ? c : CONFIG;
   }
 
@@ -63,7 +63,7 @@
 
   function emitStreamState(active, mode) {
     try {
-      window.dispatchEvent(new CustomEvent('xcloud-rs:stream-state', {
+      window.dispatchEvent(new CustomEvent('the-box:stream-state', {
         detail: { active: !!active, mode: mode || null }
       }));
     } catch (e) {
@@ -73,7 +73,7 @@
 
   /* Better xCloud full ownership check (evaluated on every request). */
   function bxActive() {
-    return getCfg().portal_mode === 'classic_better_xcloud' && window.__XCLOUD_RS_BX_ACTIVE__ === true;
+    return getCfg().portal_mode === 'classic_better_xcloud' && window.__THE_BOX_BX_ACTIVE__ === true;
   }
 
   var BYPASS_TERRITORIES = { us: 'US', br: 'BR', jp: 'JP', kr: 'KR', pl: 'PL' };
@@ -408,7 +408,7 @@
           }
         }
 
-        if (obj.gsToken) window.__XCLOUD_RS_GS_TOKEN__ = obj.gsToken;
+        if (obj.gsToken) window.__THE_BOX_GS_TOKEN__ = obj.gsToken;
 
         return changed ? jsonResponse(obj, resp) : resp;
       })
@@ -480,7 +480,7 @@
             }
             sendIpc({ cmd: 'discovered_regions', regions: mapped });
           }
-          if (obj.gsToken) window.__XCLOUD_RS_GS_TOKEN__ = obj.gsToken;
+          if (obj.gsToken) window.__THE_BOX_GS_TOKEN__ = obj.gsToken;
         })
         .catch(function () {});
     } catch (e) {
@@ -496,7 +496,7 @@
 
     /* Each /configuration response describes the current console: rebuild the list. */
     var addrs = [];
-    window.__XCLOUD_RS_REMOTE_PLAY_ADDRS__ = addrs;
+    window.__THE_BOX_REMOTE_PLAY_ADDRS__ = addrs;
     if (!sd || typeof sd !== 'object') return false;
 
     function add(ip, port) {
@@ -694,7 +694,7 @@
   }
 
   function hostCandidates() {
-    var addrs = window.__XCLOUD_RS_REMOTE_PLAY_ADDRS__;
+    var addrs = window.__THE_BOX_REMOTE_PLAY_ADDRS__;
     var out = [];
     if (!Array.isArray(addrs)) return out;
     for (var i = 0; i < addrs.length; i++) {
@@ -769,7 +769,7 @@
     }
 
     if (appendHosts) {
-      var addrs = window.__XCLOUD_RS_REMOTE_PLAY_ADDRS__;
+      var addrs = window.__THE_BOX_REMOTE_PLAY_ADDRS__;
       if (Array.isArray(addrs)) {
         for (var a = 0; a < addrs.length; a++) {
           var addr = addrs[a];
@@ -890,8 +890,8 @@
         var preferIpv6 = isXhome ? !!cfg.remote_play_prefer_ipv6 : !!cfg.prefer_ipv6;
         var hasHostAddrs =
           isXhome &&
-          Array.isArray(window.__XCLOUD_RS_REMOTE_PLAY_ADDRS__) &&
-          window.__XCLOUD_RS_REMOTE_PLAY_ADDRS__.length > 0;
+          Array.isArray(window.__THE_BOX_REMOTE_PLAY_ADDRS__) &&
+          window.__THE_BOX_REMOTE_PLAY_ADDRS__.length > 0;
         /* Nothing to rewrite unless IPv6 preference or Remote Play host injection
          * is requested; leave the response byte-for-byte untouched otherwise. */
         if (!preferIpv6 && !hasHostAddrs) return resp;
@@ -915,7 +915,7 @@
     try {
       var body = JSON.parse(text);
       if (body && typeof body.token === 'string' && body.token) {
-        window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__ = body.token;
+        window.__THE_BOX_CAPTURED_GSSV_TOKEN__ = body.token;
       }
     } catch (e) {
       /* non-JSON body */
@@ -1014,7 +1014,7 @@
   }
 
   function installFetch() {
-    if (!nativeFetch || window.fetch.__xcloudRsPatched) return;
+    if (!nativeFetch || window.fetch.__theBoxPatched) return;
 
     function captureLoginTokenPassive(input, init) {
       try {
@@ -1034,7 +1034,7 @@
       }
     }
 
-    function xcloudFetch(input, init) {
+    function theBoxFetch(input, init) {
       var rawUrl = urlOf(input);
       var info = parseUrlInfo(rawUrl);
       var url = info.href;
@@ -1228,11 +1228,11 @@
     }
 
     try {
-      Object.defineProperty(xcloudFetch, '__xcloudRsPatched', { value: true });
+      Object.defineProperty(theBoxFetch, '__theBoxPatched', { value: true });
     } catch (e) {
-      xcloudFetch.__xcloudRsPatched = true;
+      theBoxFetch.__theBoxPatched = true;
     }
-    window.fetch = xcloudFetch;
+    window.fetch = theBoxFetch;
   }
 
   /* ------------------------------------------------------------------ *
@@ -1259,7 +1259,7 @@
   function installXhr() {
     var NativeXhr = window.XMLHttpRequest;
     if (!NativeXhr || !NativeXhr.prototype) return;
-    if (NativeXhr.prototype.__xcloudRsPatched) return;
+    if (NativeXhr.prototype.__theBoxPatched) return;
 
     var proto = NativeXhr.prototype;
     var nativeOpen = proto.open;
@@ -1348,7 +1348,7 @@
     };
 
     try {
-      Object.defineProperty(proto, '__xcloudRsPatched', { value: true });
+      Object.defineProperty(proto, '__theBoxPatched', { value: true });
     } catch (e) {
       /* ignore */
     }
@@ -1458,17 +1458,17 @@
   function installPeerConnection() {
     var Native = window.RTCPeerConnection;
     if (!Native) return;
-    if (Native.__xcloudRsPatched) return;
+    if (Native.__theBoxPatched) return;
 
-    var liveSet = window.__XCLOUD_RS_PCS__;
+    var liveSet = window.__THE_BOX_PCS__;
     if (!(liveSet instanceof Set)) {
       liveSet = new Set();
-      window.__XCLOUD_RS_PCS__ = liveSet;
+      window.__THE_BOX_PCS__ = liveSet;
     }
     var connectedSet = new Set();
     var streamReportedActive = false;
 
-    function XcloudPeerConnection() {
+    function TheBoxPeerConnection() {
       var pc = new Native(...arguments);
       liveSet.add(pc);
 
@@ -1551,30 +1551,30 @@
       return pc;
     }
 
-    XcloudPeerConnection.prototype = Native.prototype;
+    TheBoxPeerConnection.prototype = Native.prototype;
 
     try {
-      Object.defineProperty(XcloudPeerConnection, 'name', { value: 'RTCPeerConnection' });
+      Object.defineProperty(TheBoxPeerConnection, 'name', { value: 'RTCPeerConnection' });
     } catch (e) {
       /* ignore */
     }
     try {
-      Object.defineProperty(XcloudPeerConnection, '__xcloudRsPatched', { value: true });
+      Object.defineProperty(TheBoxPeerConnection, '__theBoxPatched', { value: true });
     } catch (e) {
-      XcloudPeerConnection.__xcloudRsPatched = true;
+      TheBoxPeerConnection.__theBoxPatched = true;
     }
 
-    window.RTCPeerConnection = XcloudPeerConnection;
+    window.RTCPeerConnection = TheBoxPeerConnection;
     if (window.webkitRTCPeerConnection === Native) {
-      window.webkitRTCPeerConnection = XcloudPeerConnection;
+      window.webkitRTCPeerConnection = TheBoxPeerConnection;
     }
     if (window.mozRTCPeerConnection === Native) {
-      window.mozRTCPeerConnection = XcloudPeerConnection;
+      window.mozRTCPeerConnection = TheBoxPeerConnection;
     }
   }
 
   /* Stats collection is pull-only: the overlay HUD calls it while visible. */
-  window.__XCLOUD_RS_GET_STATS__ = async function () {
+  window.__THE_BOX_GET_STATS__ = async function () {
     var out = {
       active: false,
       fps: 0,
@@ -1589,7 +1589,7 @@
       codec: ''
     };
 
-    var set = window.__XCLOUD_RS_PCS__;
+    var set = window.__THE_BOX_PCS__;
     if (!(set instanceof Set) || set.size === 0) return out;
 
     var now = Date.now();
@@ -1795,8 +1795,8 @@
 
   var REMOTE_PLAY_API = {
     findGssvToken: function () {
-      if (typeof window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__ === 'string' && window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__) {
-        return window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__;
+      if (typeof window.__THE_BOX_CAPTURED_GSSV_TOKEN__ === 'string' && window.__THE_BOX_CAPTURED_GSSV_TOKEN__) {
+        return window.__THE_BOX_CAPTURED_GSSV_TOKEN__;
       }
 
       return findGssvTokenFromStorage();
@@ -1834,11 +1834,11 @@
         if (
           !login.ok &&
           (login.status === 401 || login.status === 403) &&
-          token === window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__
+          token === window.__THE_BOX_CAPTURED_GSSV_TOKEN__
         ) {
           /* The passively captured token may have gone stale: drop it and retry
            * once with whatever the storage now holds. */
-          window.__XCLOUD_RS_CAPTURED_GSSV_TOKEN__ = null;
+          window.__THE_BOX_CAPTURED_GSSV_TOKEN__ = null;
           var refreshed = findGssvTokenFromStorage();
           if (refreshed && refreshed !== token) {
             token = refreshed;
@@ -1945,7 +1945,7 @@
     }
   };
 
-  window.__XCLOUD_RS_REMOTE_PLAY__ = REMOTE_PLAY_API;
+  window.__THE_BOX_REMOTE_PLAY__ = REMOTE_PLAY_API;
 
   /* ------------------------------------------------------------------ *
    * Gamepad bridge                                                      *
@@ -2065,7 +2065,7 @@
 
       try {
         /* Non-enumerable so it never leaks into serialisation or logging. */
-        Object.defineProperty(gp, '__xcloudRsBridge', { value: true });
+        Object.defineProperty(gp, '__theBoxBridge', { value: true });
       } catch (e) {
         /* ignore */
       }
@@ -2094,7 +2094,7 @@
     }
 
     function hasNativeGamepadAt(nativeList, idx) {
-      return !!(nativeList && nativeList[idx] && nativeList[idx].connected && !nativeList[idx].__xcloudRsBridge);
+      return !!(nativeList && nativeList[idx] && nativeList[idx].connected && !nativeList[idx].__theBoxBridge);
     }
 
     function applySnapshot(idx, connected, mask, lt, rt, lx, ly, rx, ry) {
@@ -2158,7 +2158,7 @@
       }
     }
 
-    window.__XCLOUD_RS_GP__ = applySnapshot;
+    window.__THE_BOX_GP__ = applySnapshot;
 
     /* Zero-IPC fast path: the native side publishes every slot into one shared
      * 256-byte buffer using a seqlock. Reading it synchronously inside
@@ -2196,7 +2196,7 @@
       }
     }
 
-    function xcloudGetGamepads() {
+    function theBoxGetGamepads() {
       if (shmU32 && shmF32) syncAllSlotsFromShm();
 
       var nativeList = readNativeGamepads();
@@ -2223,7 +2223,7 @@
     ) {
       window.chrome.webview.addEventListener('sharedbufferreceived', function (e) {
         try {
-          if (!e || !e.additionalData || e.additionalData.type !== 'xcloud_rs_gp_shm') return;
+          if (!e || !e.additionalData || e.additionalData.type !== 'the_box_gp_shm') return;
           var buf = typeof e.getBuffer === 'function' ? e.getBuffer() : null;
           if (!buf || buf.byteLength < 256) return;
           releaseCurrentShm();
@@ -2267,13 +2267,13 @@
 
     try {
       Object.defineProperty(navigator, 'getGamepads', {
-        value: xcloudGetGamepads,
+        value: theBoxGetGamepads,
         configurable: true,
         writable: true
       });
     } catch (e) {
       try {
-        navigator.getGamepads = xcloudGetGamepads;
+        navigator.getGamepads = theBoxGetGamepads;
       } catch (e2) {
         /* ignore */
       }
