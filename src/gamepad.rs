@@ -45,6 +45,14 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild};
 /// Number of XInput slots polled by the bridge.
 const SLOT_COUNT: usize = XUSER_MAX_COUNT as usize;
 
+/// Poll iterations between foreground window checks (~32 ms at the 8 ms
+/// streaming cadence).
+const FOREGROUND_CHECK_INTERVAL: u32 = 4;
+
+/// Poll iterations between probes of disconnected secondary slots (~128 ms at
+/// the 8 ms streaming cadence) while at least one pad is connected.
+const DISCONNECTED_SLOT_POLL_INTERVAL: u32 = 16;
+
 /// Size of the WebView2 shared gamepad buffer, in bytes.
 pub const GAMEPAD_SHM_BYTES: usize = 256;
 
@@ -338,6 +346,16 @@ fn is_window_foreground(main_hwnd: isize) -> bool {
     }
 }
 
+/// Returns `true` when `slot` should be polled on this iteration.
+///
+/// Connected slots and slot 0 are polled every tick. When at least one pad
+/// is connected, disconnected secondary slots are only probed every
+/// [`DISCONNECTED_SLOT_POLL_INTERVAL`] iterations so a second controller is
+/// still detected quickly without paying for failed XInput calls every tick.
+fn should_poll_slot(slot: usize, was_connected: bool, any_connected: bool, cycle: u32) -> bool {
+    was_connected || !any_connected || slot == 0 || cycle % DISCONNECTED_SLOT_POLL_INTERVAL == 0
+}
+
 /// `XInputGetStateEx` from `xinput1_4.dll` ordinal 100.
 type XInputGetStateExFn = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 
@@ -461,9 +479,14 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
+        let mut cycle: u32 = 0;
+        let mut foreground = is_window_foreground(self.main_hwnd);
+
         while !self.stop.load(Ordering::Relaxed) {
             let wake_gen = self.current_wake_gen();
-            let foreground = is_window_foreground(self.main_hwnd);
+            if cycle % FOREGROUND_CHECK_INTERVAL == 0 {
+                foreground = is_window_foreground(self.main_hwnd);
+            }
             let streaming = self.streaming.load(Ordering::Relaxed);
             let force_resync = self.resync.swap(false, Ordering::Relaxed);
 
@@ -472,7 +495,9 @@ impl Worker {
             }
             self.was_foreground = foreground;
 
-            let any_connected = self.poll_slots(foreground, force_resync);
+            let any_connected_before = self.was_connected.iter().any(|&c| c);
+            let any_connected =
+                self.poll_slots(foreground, force_resync, cycle, any_connected_before);
 
             if foreground {
                 self.tick_rumble();
@@ -486,6 +511,7 @@ impl Worker {
                 (true, true, false, true) => 16,
             };
 
+            cycle = cycle.wrapping_add(1);
             self.wait(sleep_ms, wake_gen);
         }
 
@@ -508,10 +534,20 @@ impl Worker {
     /// Polls every slot and forwards change-driven snapshots.
     ///
     /// Returns `true` when at least one controller is connected.
-    fn poll_slots(&mut self, foreground: bool, force_resync: bool) -> bool {
+    fn poll_slots(
+        &mut self,
+        foreground: bool,
+        force_resync: bool,
+        cycle: u32,
+        any_connected_before: bool,
+    ) -> bool {
         let mut any_connected = false;
 
         for slot in 0..SLOT_COUNT {
+            if !should_poll_slot(slot, self.was_connected[slot], any_connected_before, cycle) {
+                continue;
+            }
+
             let user_index = slot as u32;
 
             let Some(state) = poll_xinput_slot(user_index) else {
@@ -1006,6 +1042,52 @@ mod tests {
             quantized_key(&snapshot),
             quantized_key(&GamepadSnapshot::neutral(0, true))
         );
+    }
+
+    #[test]
+    fn should_poll_slot_keeps_connected_slots_every_tick() {
+        for cycle in 0..64 {
+            for slot in 0..SLOT_COUNT {
+                assert!(should_poll_slot(slot, true, true, cycle));
+                assert!(should_poll_slot(slot, true, false, cycle));
+            }
+        }
+    }
+
+    #[test]
+    fn should_poll_slot_probes_all_slots_when_no_pad_connected() {
+        for cycle in 0..64 {
+            for slot in 0..SLOT_COUNT {
+                assert!(should_poll_slot(slot, false, false, cycle));
+            }
+        }
+    }
+
+    #[test]
+    fn should_poll_slot_always_polls_slot_zero() {
+        for cycle in 0..64 {
+            assert!(should_poll_slot(0, false, true, cycle));
+        }
+    }
+
+    #[test]
+    fn should_poll_slot_throttles_disconnected_secondary_slots() {
+        for slot in 1..SLOT_COUNT {
+            for cycle in 0..64 {
+                assert_eq!(
+                    should_poll_slot(slot, false, true, cycle),
+                    cycle % DISCONNECTED_SLOT_POLL_INTERVAL == 0,
+                    "slot {slot} cycle {cycle}"
+                );
+            }
+
+            assert!(should_poll_slot(slot, false, true, 0));
+            assert!(should_poll_slot(slot, false, true, 16));
+            assert!(should_poll_slot(slot, false, true, 32));
+            assert!(!should_poll_slot(slot, false, true, 1));
+            assert!(!should_poll_slot(slot, false, true, 15));
+            assert!(!should_poll_slot(slot, false, true, 17));
+        }
     }
 
     #[test]

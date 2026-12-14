@@ -52,6 +52,7 @@ pub const BLOCKED_TELEMETRY_HOSTS: &[&str] = &[
 const BASE_CHROMIUM_ARGS: &str = concat!(
     "--autoplay-policy=no-user-gesture-required ",
     "--disable-extensions ",
+    "--disable-component-extensions-with-background-pages ",
     "--disable-component-update ",
     "--disable-background-networking ",
     "--disable-sync ",
@@ -69,7 +70,7 @@ const BASE_CHROMIUM_ARGS: &str = concat!(
     "--no-first-run ",
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints,",
     "InterestFeedContentSuggestions,msEdgeSidebarV2,msHubApps,msEdgeCollections,msEdgeShoppingAssistant,",
-    "msEdgeWallet,msEdgeMiniMenu,AutofillServerCommunication,PreloadMediaEngagementData",
+    "msEdgeWallet,msEdgeMiniMenu,AutofillServerCommunication,PreloadMediaEngagementData,SpareRendererForSitePerProcess",
 );
 
 const LOW_LATENCY_CHROMIUM_ARGS: &str = concat!(
@@ -865,6 +866,7 @@ mod tests {
         for flag in [
             "--autoplay-policy=no-user-gesture-required",
             "--disable-extensions",
+            "--disable-component-extensions-with-background-pages",
             "--disable-component-update",
             "--disable-background-networking",
             "--disable-sync",
@@ -880,7 +882,7 @@ mod tests {
             "--disk-cache-size=67108864",
             "--media-cache-size=33554432",
             "--no-first-run",
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,msEdgeSidebarV2,msHubApps,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWallet,msEdgeMiniMenu,AutofillServerCommunication,PreloadMediaEngagementData",
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,msEdgeSidebarV2,msHubApps,msEdgeCollections,msEdgeShoppingAssistant,msEdgeWallet,msEdgeMiniMenu,AutofillServerCommunication,PreloadMediaEngagementData,SpareRendererForSitePerProcess",
         ] {
             assert!(args.contains(flag), "missing flag: {flag}");
         }
