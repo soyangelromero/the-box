@@ -65,23 +65,32 @@
     pathname.indexOf('/launch/') === -1
   ) {
     var STORAGE_KEY = '__the_box_optout';
-    var guard = null;
+    var WINDOW_MS = 90000;
+    var MAX_ATTEMPTS = 12;
+
+    // Sliding window of attempt timestamps (ms). Tolerate corrupted or
+    // legacy-shaped data by treating anything that is not an array of
+    // finite numbers as an empty history.
+    var attempts = [];
     try {
-      guard = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');
+      var parsed = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');
+      if (Array.isArray(parsed)) {
+        attempts = parsed.filter(function (ts) {
+          return typeof ts === 'number' && isFinite(ts);
+        });
+      }
     } catch (e) {
-      guard = null;
+      attempts = [];
     }
 
     var now = Date.now();
-    var looping = !!(
-      guard &&
-      typeof guard.count === 'number' &&
-      typeof guard.ts === 'number' &&
-      now - guard.ts < 20000 &&
-      guard.count >= 2
-    );
+    // Prune attempts older than the sliding window.
+    attempts = attempts.filter(function (ts) {
+      return now - ts <= WINDOW_MS;
+    });
 
-    if (looping) {
+    if (attempts.length >= MAX_ATTEMPTS) {
+      // Looping: notify once and stay on play.xbox.com instead of redirecting.
       sendIpc({
         cmd: 'bx_notification',
         level: 'warn',
@@ -89,12 +98,9 @@
           'Microsoft redirigió a play.xbox.com repetidamente. Cambia a modo play.xbox.com en F9 si el opt-out fue deshabilitado.'
       });
     } else {
-      var count = 1;
-      if (guard && typeof guard.count === 'number' && typeof guard.ts === 'number' && now - guard.ts < 20000) {
-        count = guard.count + 1;
-      }
+      attempts.push(now);
       try {
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ count: count, ts: now }));
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(attempts));
       } catch (e) {
         /* storage disabled */
       }

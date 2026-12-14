@@ -323,6 +323,7 @@ fn apply_config_update(
         state.config.block_telemetry,
         state.config.resolved_bypass_ip(),
         state.config.portal_mode == PortalMode::ClassicBetterXcloud,
+        Some(state.config.classic_migration_url()),
     );
 
     // A bypass/locale change must not keep the territory resolved from the
@@ -425,13 +426,18 @@ fn main() {
         .build(&window)
         .expect("No se pudo inicializar WebView2");
 
+    let redirect_proxy = proxy.clone();
     let mut net_controller = webview_net::attach_webview2_hooks(
         &webview,
         NetInterceptState {
             block_telemetry: initial_config.block_telemetry,
             bypass_ip: initial_config.resolved_bypass_ip(),
             classic_mode: initial_config.portal_mode == PortalMode::ClassicBetterXcloud,
+            classic_migration_url: Some(initial_config.classic_migration_url()),
         },
+        std::sync::Arc::new(move |url: String| {
+            let _ = redirect_proxy.send_event(UserEvent::NavigateTarget(url));
+        }),
     )
     .expect("No se pudieron registrar los hooks nativos de WebView2");
 

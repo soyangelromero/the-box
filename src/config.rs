@@ -296,6 +296,34 @@ impl AppConfig {
             PortalMode::ClassicBetterXcloud => format!("https://www.xbox.com/{locale}/play"),
         }
     }
+
+    /// Builds the `/migration/clear` URL that clears Microsoft's migration
+    /// cookie and redirects back to [`Self::target_url`].
+    ///
+    /// Used by the native navigation hook in classic mode: cancelling a
+    /// navigation to `play.xbox.com` and navigating here instead keeps the
+    /// classic portal even when `www.xbox.com` bounces back stronger.
+    pub fn classic_migration_url(&self) -> String {
+        format!(
+            "https://play.xbox.com/migration/clear?returnUrl={}",
+            percent_encode_component(&self.target_url())
+        )
+    }
+}
+
+/// Percent-encodes a URL component value (same set as JavaScript
+/// `encodeURIComponent` for the characters that appear in portal URLs).
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -415,6 +443,19 @@ mod tests {
             ..AppConfig::default()
         };
         assert_eq!(config.target_url(), "https://www.xbox.com/en-US/play");
+    }
+
+    #[test]
+    fn classic_migration_url_clears_and_returns_to_classic_portal() {
+        let config = AppConfig {
+            portal_mode: PortalMode::ClassicBetterXcloud,
+            site_locale: "en-US".to_string(),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            config.classic_migration_url(),
+            "https://play.xbox.com/migration/clear?returnUrl=https%3A%2F%2Fwww.xbox.com%2Fen-US%2Fplay"
+        );
     }
 
     #[test]

@@ -85,6 +85,10 @@ For each request the handler can:
 
 The `territory` cookie is cleared before the first navigation and whenever the configuration changes, because `play.xbox.com` prefers that cookie over the IP-derived territory. A stale value would keep the catalogue pinned to an old region.
 
+### Native classic-portal guard
+
+Microsoft intermittently bounces `www.xbox.com/play` back to `play.xbox.com` (`307`, then a service-worker shell served at `/`). In classic mode a `NavigationStarting` handler therefore cancels main-frame navigations to `play.xbox.com` (except `/migration/clear`, Remote Play and launch routes) before the new portal loads, and asks the host event loop to navigate to the `/migration/clear` URL instead. The redirect is deferred through a navigation sink because calling `Navigate` from inside the event leaves a cancelled, errored page. A sliding-window limiter (12 redirects per 90 s, shared shape with the `bx_bridge.js` guard) stops a true redirect loop; when it trips, the navigation is allowed and the new portal loads. The child-frame filter compares the event sender with the core WebView2 identity, since this WebView2 SDK does not expose `IsMainFrame` on `NavigationStartingEventArgs`.
+
 ## JavaScript layers
 
 ### `the_box_core.js`
@@ -106,7 +110,7 @@ Runs in a closed shadow root so portal CSS cannot affect it. It registers the ho
 
 Only runs in classic mode on `www.xbox.com` and `play.xbox.com`. It:
 
-- redirects `play.xbox.com` to the classic portal with a session-storage loop guard (except for Remote Play/launch routes);
+- redirects `play.xbox.com` to the classic portal with a sliding-window session-storage loop guard (12 attempts per 90 s; except for Remote Play/launch routes). This is a backup for the native `NavigationStarting` guard described above;
 - pre-seeds `window.BX_FLAGS`;
 - mirrors the Rust configuration into `localStorage.BetterXcloud` using the uppercase region keys expected by Better xCloud;
 - intentionally does **not** install `window.AppInterface`, so Better xCloud runs in native Windows desktop mode.

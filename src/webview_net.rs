@@ -6,8 +6,10 @@
 //! init scripts used by the application.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment12, ICoreWebView2Settings5, ICoreWebView2Settings6,
@@ -20,8 +22,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
 };
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, PermissionRequestedEventHandler,
-    TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationStartingEventHandler,
+    PermissionRequestedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -156,6 +158,9 @@ pub struct NetInterceptState {
     pub bypass_ip: Option<String>,
     /// Whether the app is currently in classic `www.xbox.com` Better xCloud mode.
     pub classic_mode: bool,
+    /// `/migration/clear` URL used to send navigations back to the classic
+    /// portal. Only consulted while `classic_mode` is enabled.
+    pub classic_migration_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -205,6 +210,7 @@ impl WebViewNetController {
         block_telemetry: bool,
         bypass_ip: Option<String>,
         classic_mode: bool,
+        classic_migration_url: Option<String>,
     ) {
         let mut state = match self.net_state.write() {
             Ok(guard) => guard,
@@ -214,6 +220,7 @@ impl WebViewNetController {
         state.block_telemetry = block_telemetry;
         state.bypass_ip = bypass_ip;
         state.classic_mode = classic_mode;
+        state.classic_migration_url = classic_migration_url;
     }
 
     /// Replaces the unified document-start script bundle executed on every new document,
@@ -405,6 +412,68 @@ fn parse_uri(raw: &str) -> Option<url::Url> {
     url::Url::parse(raw).ok()
 }
 
+/// Maximum classic-portal redirects allowed inside [`CLASSIC_REDIRECT_WINDOW`].
+const CLASSIC_REDIRECT_MAX: usize = 12;
+/// Sliding window for [`ClassicRedirectLimiter`] and the JS opt-out guard.
+const CLASSIC_REDIRECT_WINDOW: Duration = Duration::from_secs(90);
+
+/// Sliding-window limiter for native classic-portal redirects.
+///
+/// Microsoft intermittently bounces `www.xbox.com/play` back:
+/// `play.xbox.com → /migration/clear → www → 307 play…`. The native hook may
+/// follow that bounce a bounded number of times (the bounce normally settles
+/// on the classic portal after a few cycles); if it does not settle, the
+/// limiter stops cancelling navigations instead of looping forever.
+#[derive(Debug, Default)]
+struct ClassicRedirectLimiter {
+    attempts: VecDeque<Instant>,
+}
+
+impl ClassicRedirectLimiter {
+    fn try_acquire(&mut self, now: Instant) -> bool {
+        self.try_acquire_at(now, CLASSIC_REDIRECT_MAX, CLASSIC_REDIRECT_WINDOW)
+    }
+
+    fn try_acquire_at(&mut self, now: Instant, max: usize, window: Duration) -> bool {
+        while let Some(&oldest) = self.attempts.front() {
+            if now.duration_since(oldest) > window {
+                self.attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.attempts.len() >= max {
+            return false;
+        }
+        self.attempts.push_back(now);
+        true
+    }
+}
+
+/// Returns `true` when a main-frame navigation to `parsed` must be sent back
+/// to the classic portal in classic mode.
+///
+/// Mirrors the exclusions of the `bx_bridge.js` opt-out redirect: the
+/// migration endpoint itself, Remote Play pages and console/cloud launch
+/// routes are left alone.
+fn is_classic_redirect_target(parsed: &url::Url) -> bool {
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case("play.xbox.com") {
+        return false;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    !(path.contains("/migration/clear")
+        || path.contains("/remoteplay/")
+        || path.ends_with("/remoteplay")
+        || path.contains("/consoles/launch/")
+        || path.contains("/launch/"))
+}
+
 /// Returns the lowercased host component of an absolute URI.
 #[cfg(test)]
 fn uri_host(uri: &str) -> Option<String> {
@@ -482,9 +551,16 @@ unsafe fn read_and_free_pwstr(value: PWSTR) -> String {
 }
 
 /// Attaches network interception, permission and settings hooks to `webview`.
+///
+/// `navigate_sink` is invoked (from the WebView2 UI thread) with a URL that
+/// the host should load in the webview, e.g. when the native classic-portal
+/// guard cancels a navigation to `play.xbox.com`. Navigating from inside the
+/// `NavigationStarting` handler itself is unreliable, so the actual load is
+/// deferred to the host event loop.
 pub fn attach_webview2_hooks(
     webview: &wry::WebView,
     initial_state: NetInterceptState,
+    navigate_sink: Arc<dyn Fn(String) + Send + Sync + 'static>,
 ) -> Result<WebViewNetController, String> {
     let core = WebViewExtWindows::webview(webview);
 
@@ -674,6 +750,71 @@ pub fn attach_webview2_hooks(
             &mut 0i64,
         )
         .map_err(|error| format!("No se pudo registrar PermissionRequested: {error}"))?;
+
+        // Native classic-portal guard: Microsoft intermittently bounces
+        // `www.xbox.com/play` back to `play.xbox.com` (307, then a service-
+        // worker shell), which defeated the document-start opt-out once its
+        // loop guard gave up. Cancelling the navigation before the new portal
+        // loads and going through `/migration/clear` keeps the classic page
+        // regardless of page scripts. A bounded sliding-window limiter stops
+        // a true redirect loop.
+        let nav_state = Arc::clone(&net_state);
+        let nav_webview = core.clone();
+        let classic_redirects = Arc::new(Mutex::new(ClassicRedirectLimiter::default()));
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+
+                // This SDK/webview2-com version does not expose IsMainFrame on
+                // NavigationStartingEventArgs. Only the main (top-level) frame
+                // reports the core WebView2 itself as the sender; child-frame
+                // navigations report their frame object instead.
+                let Some(sender) = sender else {
+                    return Ok(());
+                };
+                if Interface::as_raw(&sender) != Interface::as_raw(&nav_webview) {
+                    return Ok(());
+                }
+
+                let (classic_mode, migration_url) = {
+                    let state = match nav_state.read() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    (state.classic_mode, state.classic_migration_url.clone())
+                };
+                let Some(migration_url) = migration_url.filter(|_| classic_mode) else {
+                    return Ok(());
+                };
+
+                let mut uri_ptr = PWSTR::null();
+                args.Uri(&mut uri_ptr)?;
+                let uri = read_and_free_pwstr(uri_ptr);
+                let Some(parsed) = parse_uri(&uri) else {
+                    return Ok(());
+                };
+                if !is_classic_redirect_target(&parsed) {
+                    return Ok(());
+                }
+
+                let allowed = match classic_redirects.lock() {
+                    Ok(mut limiter) => limiter.try_acquire(Instant::now()),
+                    Err(poisoned) => poisoned.into_inner().try_acquire(Instant::now()),
+                };
+                if !allowed {
+                    return Ok(());
+                }
+
+                args.SetCancel(true)?;
+                navigate_sink(migration_url);
+
+                Ok(())
+            })),
+            &mut 0i64,
+        )
+        .map_err(|error| format!("No se pudo registrar NavigationStarting: {error}"))?;
     }
 
     let gamepad_shm = create_gamepad_shared_buffer(&core);
@@ -842,6 +983,48 @@ mod tests {
             format_forwarded_header("2001:db8::1"),
             "for=\"[2001:db8::1]\""
         );
+    }
+
+    #[test]
+    fn classic_redirect_target_matches_play_portal_only() {
+        let target = |url: &str| url::Url::parse(url).map(|u| is_classic_redirect_target(&u));
+
+        assert_eq!(target("https://play.xbox.com/"), Ok(true));
+        assert_eq!(target("https://play.xbox.com/es-es"), Ok(true));
+        assert_eq!(target("https://play.xbox.com/es-es/play"), Ok(true));
+        assert_eq!(target("https://PLAY.XBOX.COM/es-es"), Ok(true));
+
+        assert_eq!(
+            target("https://play.xbox.com/migration/clear?returnUrl=x"),
+            Ok(false)
+        );
+        assert_eq!(target("https://play.xbox.com/es-es/remoteplay"), Ok(false));
+        assert_eq!(
+            target("https://play.xbox.com/es-es/remoteplay/F4001E78"),
+            Ok(false)
+        );
+        assert_eq!(
+            target("https://play.xbox.com/consoles/launch/ABC"),
+            Ok(false)
+        );
+        assert_eq!(target("https://play.xbox.com/es-es/launch/ABC"), Ok(false));
+        assert_eq!(target("https://www.xbox.com/es-ES/play"), Ok(false));
+        assert_eq!(target("http://play.xbox.com/es-es"), Ok(false));
+    }
+
+    #[test]
+    fn classic_redirect_limiter_bounds_bounces() {
+        let start = Instant::now();
+        let mut limiter = ClassicRedirectLimiter::default();
+
+        for _ in 0..CLASSIC_REDIRECT_MAX {
+            assert!(limiter.try_acquire_at(start, CLASSIC_REDIRECT_MAX, Duration::from_secs(90)));
+        }
+        assert!(!limiter.try_acquire_at(start, CLASSIC_REDIRECT_MAX, Duration::from_secs(90)));
+
+        // Once the window has slid past the first attempts, redirects flow again.
+        let later = start + Duration::from_secs(91);
+        assert!(limiter.try_acquire_at(later, CLASSIC_REDIRECT_MAX, Duration::from_secs(90)));
     }
 
     #[test]
