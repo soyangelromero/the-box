@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Environment12, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_2,
-    ICoreWebView2_22, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PERMISSION_KIND,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+    ICoreWebView2, ICoreWebView2Environment12, ICoreWebView2Settings4, ICoreWebView2Settings5,
+    ICoreWebView2Settings6, ICoreWebView2Settings8, ICoreWebView2SharedBuffer, ICoreWebView2_17,
+    ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_22, ICoreWebView2_3,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationStartingEventHandler,
@@ -38,7 +39,6 @@ const GAMEPAD_SHM_BYTES: u64 = 256;
 /// Hosts that are known to receive Microsoft / third-party telemetry.
 pub const BLOCKED_TELEMETRY_HOSTS: &[&str] = &[
     "arc.msn.com",
-    "browser.events.data.microsoft.com",
     "dc.services.visualstudio.com",
     "o427368.ingest.sentry.io",
     "mscom.demdex.net",
@@ -551,6 +551,52 @@ unsafe fn read_and_free_pwstr(value: PWSTR) -> String {
     text
 }
 
+/// Builds the response headers for a blocked telemetry request.
+///
+/// The Microsoft 1DS SDK sends credentialed requests, which reject a wildcard
+/// `Access-Control-Allow-Origin`. Echo the exact origin with credentials for
+/// the Xbox portals and fall back to `*` for anything else.
+fn blocked_telemetry_headers(origin: Option<&str>, allow_headers: Option<&str>) -> String {
+    let origin = origin.map(str::trim).filter(|value| !value.is_empty());
+    let allowed_origin = origin.filter(|value| {
+        value.eq_ignore_ascii_case("https://www.xbox.com")
+            || value.eq_ignore_ascii_case("https://play.xbox.com")
+    });
+
+    if let Some(origin) = allowed_origin {
+        let mut headers = format!(
+            "Content-Type: application/json\r\n\
+             Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Credentials: true\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        );
+        if let Some(allow_headers) = allow_headers
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            headers.push_str(&format!(
+                "Access-Control-Allow-Headers: {allow_headers}\r\n"
+            ));
+        }
+        headers
+    } else {
+        "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *".to_string()
+    }
+}
+
+unsafe fn request_header(
+    headers: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2HttpRequestHeaders,
+    name: windows::core::PCWSTR,
+) -> String {
+    let mut value_ptr = PWSTR::null();
+    if headers.GetHeader(name, &mut value_ptr).is_err() {
+        free_pwstr(value_ptr);
+        return String::new();
+    }
+    read_and_free_pwstr(value_ptr)
+}
+
 /// Attaches network interception, permission and settings hooks to `webview`.
 ///
 /// `navigate_sink` is invoked (from the WebView2 UI thread) with a URL that
@@ -572,6 +618,20 @@ pub fn attach_webview2_hooks(
         let _ = settings.SetIsStatusBarEnabled(false);
         let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
         let _ = settings.SetIsBuiltInErrorPageEnabled(true);
+        let _ = settings.SetIsZoomControlEnabled(false);
+    }
+
+    // Best-effort: disable autofill and SmartScreen reputation checks to cut
+    // background network work in the embedded browser.
+    if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+        unsafe {
+            let _ = settings4.SetIsGeneralAutofillEnabled(false);
+        }
+    }
+    if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+        unsafe {
+            let _ = settings8.SetIsReputationCheckingRequired(false);
+        }
     }
 
     // Best-effort: avoid zoom gestures and swipe-to-navigate overhead.
@@ -621,7 +681,11 @@ pub fn attach_webview2_hooks(
     let net_state = Arc::new(RwLock::new(initial_state));
 
     let request_state = Arc::clone(&net_state);
-    let request_webview = core.clone();
+    let environment = unsafe {
+        core.cast::<ICoreWebView2_2>()
+            .and_then(|webview2| webview2.Environment())
+            .map_err(|error| format!("No se pudo obtener el entorno de WebView2: {error}"))?
+    };
 
     unsafe {
         core.add_WebResourceRequested(
@@ -667,14 +731,21 @@ pub fn attach_webview2_hooks(
                     && !(host_matches(host, IRIS_HOST) && !classic_mode);
 
                 if blocked {
-                    let environment = request_webview.cast::<ICoreWebView2_2>()?.Environment()?;
+                    let request_headers = request.Headers()?;
+                    let origin = request_header(&request_headers, w!("Origin"));
+                    let allow_headers =
+                        request_header(&request_headers, w!("Access-Control-Request-Headers"));
+                    let response_headers = blocked_telemetry_headers(
+                        (!origin.is_empty()).then_some(origin.as_str()),
+                        (!allow_headers.is_empty()).then_some(allow_headers.as_str()),
+                    );
                     let stream = SHCreateMemStream(Some(TELEMETRY_BLOCK_BODY));
 
                     let response = environment.CreateWebResourceResponse(
                         stream.as_ref(),
                         200,
                         w!("OK"),
-                        w!("Content-Type: application/json\r\nAccess-Control-Allow-Origin: *"),
+                        &HSTRING::from(response_headers),
                     )?;
 
                     args.SetResponse(&response)?;
@@ -829,7 +900,6 @@ pub fn attach_webview2_hooks(
     // Clear any stale territory cookie before the first navigation, so the
     // gallery does not keep resolving territory from an old cookie.
     controller.clear_territory_cookie();
-    controller.set_low_memory_mode(true);
     Ok(controller)
 }
 
@@ -1053,6 +1123,53 @@ mod tests {
         assert!(host_matches("foo.arc.msn.com", IRIS_HOST));
         assert!(!host_matches("notarc.msn.com", IRIS_HOST));
         assert!(!host_matches("arc.msn.com.evil.test", IRIS_HOST));
+    }
+
+    #[test]
+    fn blocked_telemetry_headers_echo_allowed_origin_with_credentials() {
+        let headers = blocked_telemetry_headers(
+            Some("https://www.xbox.com"),
+            Some("authorization, content-type"),
+        );
+
+        assert!(headers.starts_with("Content-Type: application/json\r\n"));
+        assert!(headers.contains("Access-Control-Allow-Origin: https://www.xbox.com\r\n"));
+        assert!(headers.contains("Access-Control-Allow-Credentials: true\r\n"));
+        assert!(headers.contains("Vary: Origin\r\n"));
+        assert!(headers.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
+        assert!(headers.contains("Access-Control-Allow-Headers: authorization, content-type\r\n"));
+
+        let without_request_headers =
+            blocked_telemetry_headers(Some("https://play.xbox.com"), None);
+        assert!(without_request_headers
+            .contains("Access-Control-Allow-Origin: https://play.xbox.com\r\n"));
+        assert!(without_request_headers.contains("Access-Control-Allow-Credentials: true\r\n"));
+        assert!(!without_request_headers.contains("Access-Control-Allow-Headers:"));
+
+        let mixed_case = blocked_telemetry_headers(Some("HTTPS://PLAY.XBOX.COM"), Some(""));
+        assert!(mixed_case.contains("Access-Control-Allow-Origin: HTTPS://PLAY.XBOX.COM\r\n"));
+        assert!(!mixed_case.contains("Access-Control-Allow-Headers:"));
+    }
+
+    #[test]
+    fn blocked_telemetry_headers_use_wildcard_for_other_origins() {
+        for origin in [
+            None,
+            Some(""),
+            Some("https://evil.example"),
+            Some("https://xbox.com"),
+            Some("https://www.xbox.com.evil.example"),
+        ] {
+            let headers = blocked_telemetry_headers(origin, Some("authorization"));
+
+            assert_eq!(
+                headers,
+                "Content-Type: application/json\r\nAccess-Control-Allow-Origin: *"
+            );
+            assert!(!headers.contains("Access-Control-Allow-Credentials"));
+            assert!(!headers.contains("Access-Control-Allow-Headers"));
+            assert!(!headers.contains("Vary: Origin"));
+        }
     }
 
     #[test]

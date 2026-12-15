@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Blocked page-initiated `window.close()` on the top-level portal window so a stream error or "exit stream" action cannot shut down the desktop app.
 - Added a branded startup splash screen and fixed a ~60 s first-load stall by delaying the classic `/migration/clear` redirect 500 ms so WebView2's cancellation of the `play.xbox.com` bounce settles first.
 - Increased the WebView2 disk cache from 64 MB to 256 MB to keep portal assets between launches.
+- Fixed controller focus recovery after Alt-Tab, the gamepad seqlock publish barrier, low-memory mode on focus, and the delayed classic migration guard race.
+- Optimized `navigator.getGamepads()` (native pads first, no per-frame allocations when the bridge is idle, cached button masks) and added a Better xCloud fetch fast path.
+- Propagated the configured priority to WebView2 helper processes while streaming (capped at AboveNormal; idle helpers untouched).
+- Improved blocked-telemetry CORS for credentialed requests, cached the WebView2 environment, disabled zoom/general autofill/SmartScreen reputation checks, and removed duplicate telemetry host filters.
 
 ## [0.1.0] - 2026-12-08
 

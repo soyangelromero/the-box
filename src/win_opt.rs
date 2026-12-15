@@ -18,10 +18,10 @@ use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, SetPriorityClass,
-    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_VM_READ,
+    GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, OpenProcess, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_CREATION_FLAGS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ,
 };
 
 use crate::config::ProcessPriority;
@@ -67,6 +67,53 @@ pub fn apply_process_priority(priority: ProcessPriority) {
 
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
+}
+
+/// Returns the priority class applied to WebView2 helper processes.
+fn stream_child_priority_class(streaming: bool) -> PROCESS_CREATION_FLAGS {
+    if streaming {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    }
+}
+
+/// Raises WebView2 helper processes to AboveNormal while streaming, or returns
+/// them to Normal afterwards. The root process keeps its configured priority;
+/// idle (already lowered) helper processes are left untouched.
+pub fn set_webview_child_priority(streaming: bool) {
+    let root_pid = unsafe { GetCurrentProcessId() };
+    let target = stream_child_priority_class(streaming);
+
+    for (pid, is_root) in collect_process_tree_pids() {
+        if is_root || pid == root_pid {
+            continue;
+        }
+
+        let handle = match unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        } {
+            Ok(handle) => HandleGuard::new(handle),
+            Err(_) => continue,
+        };
+
+        let current = unsafe { GetPriorityClass(handle.raw()) };
+        if current == 0 || current == IDLE_PRIORITY_CLASS.0 {
+            continue;
+        }
+
+        if current == target.0 {
+            continue;
+        }
+
+        unsafe {
+            let _ = SetPriorityClass(handle.raw(), target);
+        }
     }
 }
 
@@ -241,6 +288,17 @@ mod tests {
 
         assert!(tree.iter().any(|(pid, is_root)| *pid == root && *is_root));
         assert!(tree.iter().filter(|(_, is_root)| *is_root).count() == 1);
+    }
+
+    #[test]
+    fn stream_child_priority_switches_between_above_normal_and_normal() {
+        assert_eq!(
+            stream_child_priority_class(true),
+            ABOVE_NORMAL_PRIORITY_CLASS
+        );
+        assert_eq!(stream_child_priority_class(false), NORMAL_PRIORITY_CLASS);
+        assert_ne!(stream_child_priority_class(true).0, IDLE_PRIORITY_CLASS.0);
+        assert_ne!(stream_child_priority_class(false).0, IDLE_PRIORITY_CLASS.0);
     }
 
     #[test]

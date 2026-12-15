@@ -42,6 +42,8 @@ mod webview_net;
 mod win_opt;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tao::dpi::LogicalSize;
@@ -52,7 +54,7 @@ use tao::window::{Fullscreen, WindowBuilder};
 use tray_icon::menu::{MenuEvent, MenuId};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
-use crate::config::{AppConfig, PortalMode};
+use crate::config::{AppConfig, PortalMode, ProcessPriority};
 use crate::ipc::{BxScriptStatus, DiscoveredRegion, HostEvent, IpcRequest, MemorySnapshot};
 use crate::tray::{AppTray, TrayAction};
 use crate::webview_net::{NetInterceptState, WebViewNetController};
@@ -86,6 +88,10 @@ enum UserEvent {
         notify: bool,
     },
     NavigateTarget(String),
+    ClassicMigration {
+        url: String,
+        generation: u64,
+    },
     ReloadPage,
 }
 
@@ -324,6 +330,9 @@ fn apply_config_update(
     }
 
     win_opt::apply_process_priority(state.config.process_priority);
+    win_opt::set_webview_child_priority(
+        state.is_streaming && state.config.process_priority != ProcessPriority::Normal,
+    );
     if state.is_streaming {
         win_opt::set_prevent_sleep(state.config.prevent_sleep);
     }
@@ -435,7 +444,9 @@ fn main() {
         .build(&window)
         .expect("No se pudo inicializar WebView2");
 
+    let classic_migration_generation = Arc::new(AtomicU64::new(0));
     let redirect_proxy = proxy.clone();
+    let sink_generation = classic_migration_generation.clone();
     let mut net_controller = webview_net::attach_webview2_hooks(
         &webview,
         NetInterceptState {
@@ -444,18 +455,19 @@ fn main() {
             classic_mode: initial_config.portal_mode == PortalMode::ClassicBetterXcloud,
             classic_migration_url: Some(initial_config.classic_migration_url()),
         },
-        std::sync::Arc::new(move |url: String| {
+        Arc::new(move |url: String| {
             if url.contains("/migration/clear") {
                 // Navigating to /migration/clear in the same instant the
                 // play.xbox.com navigation is cancelled leaves the request
                 // stalled for ~60 s in WebView2. Letting the cancel settle
                 // first makes the redirect complete in milliseconds.
+                let generation = sink_generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let delayed = redirect_proxy.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(
                         CLASSIC_MIGRATION_DELAY_MS,
                     ));
-                    let _ = delayed.send_event(UserEvent::NavigateTarget(url));
+                    let _ = delayed.send_event(UserEvent::ClassicMigration { url, generation });
                 });
             } else {
                 let _ = redirect_proxy.send_event(UserEvent::NavigateTarget(url));
@@ -549,10 +561,10 @@ fn main() {
                 event: WindowEvent::Focused(focused),
                 ..
             } => {
-                if !focused && !state.is_streaming {
-                    net_controller.set_low_memory_mode(true);
-                } else if focused {
-                    net_controller.set_low_memory_mode(!state.is_streaming);
+                if state.is_streaming {
+                    net_controller.set_low_memory_mode(false);
+                } else {
+                    net_controller.set_low_memory_mode(!focused);
                 }
             }
             Event::UserEvent(user_event) => match user_event {
@@ -560,7 +572,15 @@ fn main() {
                     net_controller.post_web_message(&msg.to_wire_message());
                 }
                 UserEvent::NavigateTarget(url) => {
+                    classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                     let _ = webview.load_url(&url);
+                }
+                UserEvent::ClassicMigration { url, generation } => {
+                    if state.config.portal_mode == PortalMode::ClassicBetterXcloud
+                        && classic_migration_generation.load(Ordering::SeqCst) == generation
+                    {
+                        let _ = webview.load_url(&url);
+                    }
                 }
                 UserEvent::ReloadPage => {
                     let _ = webview.evaluate_script("location.reload();");
@@ -574,10 +594,11 @@ fn main() {
                             if state.is_streaming {
                                 state.is_streaming = false;
                                 win_opt::set_prevent_sleep(false);
+                                win_opt::set_webview_child_priority(false);
                                 window.set_title(DEFAULT_WINDOW_TITLE);
                                 gamepad_bridge.set_streaming(false);
                                 gamepad_bridge.stop_all_rumble();
-                                net_controller.set_low_memory_mode(true);
+                                net_controller.set_low_memory_mode(false);
                             }
                             net_controller.post_gamepad_shared_buffer();
                             gamepad_bridge.resync_all();
@@ -685,6 +706,9 @@ fn main() {
                             state.is_streaming = active;
                             net_controller.set_low_memory_mode(!active);
                             win_opt::set_prevent_sleep(active && state.config.prevent_sleep);
+                            win_opt::set_webview_child_priority(
+                                active && state.config.process_priority != ProcessPriority::Normal,
+                            );
                             gamepad_bridge.set_streaming(active);
                             if !active {
                                 gamepad_bridge.stop_all_rumble();
@@ -762,6 +786,9 @@ fn main() {
                                 net_controller.resume();
                                 state.is_webview_suspended = false;
                                 window.set_focus();
+                            } else if state.is_webview_suspended || window.is_minimized() {
+                                net_controller.resume();
+                                state.is_webview_suspended = false;
                             }
                             send_host_event(&webview, &HostEvent::TogglePanel);
                         }

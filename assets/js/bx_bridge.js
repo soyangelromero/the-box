@@ -31,7 +31,7 @@
    * tray Quit) so a stream error or an "exit stream" action cannot shut the
    * desktop app down. Auth pages are excluded because the login flow may
    * legitimately close its window. */
-  var pathNow = String(location.pathname || '');
+  var pathNow = String(location.pathname || '').toLowerCase();
   if (!window.opener && pathNow.indexOf('/auth/') === -1 && pathNow.indexOf('/oauth') === -1) {
     try {
       Object.defineProperty(window, 'close', {
@@ -82,7 +82,7 @@
     cfg.portal_mode === 'classic_better_xcloud' &&
     HOST === 'play.xbox.com' &&
     pathname.indexOf('/migration/clear') === -1 &&
-    pathname.indexOf('/remoteplay/') === -1 &&
+    !/\/remoteplay(?:\/|$)/i.test(pathname) &&
     pathname.indexOf('/consoles/launch/') === -1 &&
     pathname.indexOf('/launch/') === -1
   ) {
@@ -206,7 +206,8 @@
       }
       data['stream.video.codecProfile'] = cfg.codec_profile || 'default';
 
-      localStorage.setItem('BetterXcloud', JSON.stringify(data));
+      var nextRaw = JSON.stringify(data);
+      if (nextRaw !== raw) localStorage.setItem('BetterXcloud', nextRaw);
     } catch (e) {
       /* storage disabled or corrupted payload */
     }

@@ -204,6 +204,9 @@ impl GamepadShmView {
         let prev_seq = words[base].load(Ordering::Relaxed);
         let odd_seq = (prev_seq & !1u32).wrapping_add(1);
         words[base].store(odd_seq, Ordering::Release);
+        // Publish barrier: keep the relaxed payload stores below from being
+        // reordered ahead of the odd sequence word above.
+        std::sync::atomic::fence(Ordering::Release);
 
         words[base + 1].store(u32::from(snap.connected), Ordering::Relaxed);
         words[base + 2].store(snap.buttons_mask, Ordering::Relaxed);
@@ -484,18 +487,26 @@ impl Worker {
 
         while !self.stop.load(Ordering::Relaxed) {
             let wake_gen = self.current_wake_gen();
-            if cycle % FOREGROUND_CHECK_INTERVAL == 0 {
-                foreground = is_window_foreground(self.main_hwnd);
-            }
             let streaming = self.streaming.load(Ordering::Relaxed);
             let force_resync = self.resync.swap(false, Ordering::Relaxed);
+            let any_connected_before = self.was_connected.iter().any(|&c| c);
+
+            // Check focus on every iteration except the fast streaming path
+            // (8 ms, pad connected, window currently focused), where the
+            // full check is throttled to FOREGROUND_CHECK_INTERVAL cycles.
+            if !foreground
+                || !streaming
+                || !any_connected_before
+                || cycle % FOREGROUND_CHECK_INTERVAL == 0
+            {
+                foreground = is_window_foreground(self.main_hwnd);
+            }
 
             if self.was_foreground && !foreground {
                 self.suspend_inputs();
             }
             self.was_foreground = foreground;
 
-            let any_connected_before = self.was_connected.iter().any(|&c| c);
             let any_connected =
                 self.poll_slots(foreground, force_resync, cycle, any_connected_before);
 

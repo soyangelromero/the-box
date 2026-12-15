@@ -1036,6 +1036,10 @@
 
     function theBoxFetch(input, init) {
       var rawUrl = urlOf(input);
+      /* Better xCloud fast path: only xboxlive.com traffic needs any hooking. */
+      if (bxActive() && rawUrl.toLowerCase().indexOf('xboxlive.com') === -1) {
+        return nativeFetch.apply(this, arguments);
+      }
       var info = parseUrlInfo(rawUrl);
       var url = info.href;
       var host = info.host;
@@ -1273,10 +1277,6 @@
         url: String(url || '')
       });
       return nativeOpen.apply(this, arguments);
-    };
-
-    proto.setRequestHeader = function () {
-      return nativeSetHeader.apply(this, arguments);
     };
 
     proto.send = function (body) {
@@ -1964,6 +1964,8 @@
     var shmF32 = null;
     var shmBuf = null;
     var lastShmChange = [0, 0, 0, 0];
+    var lastMasks = [0, 0, 0, 0];
+    var EMPTY_GAMEPADS = [null, null, null, null];
 
     function releaseCurrentShm() {
       shmU32 = null;
@@ -2113,11 +2115,14 @@
       gp.timestamp =
         typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 
-      for (var i = 0; i < 17; i++) {
-        var pressed = !!(mask & (1 << i));
-        gp.buttons[i].pressed = pressed;
-        gp.buttons[i].touched = pressed;
-        gp.buttons[i].value = pressed ? 1 : 0;
+      if (!wasConnected || mask !== lastMasks[idx]) {
+        for (var i = 0; i < 17; i++) {
+          var pressed = !!(mask & (1 << i));
+          gp.buttons[i].pressed = pressed;
+          gp.buttons[i].touched = pressed;
+          gp.buttons[i].value = pressed ? 1 : 0;
+        }
+        lastMasks[idx] = mask;
       }
 
       gp.buttons[6].value = lt;
@@ -2163,45 +2168,67 @@
     /* Zero-IPC fast path: the native side publishes every slot into one shared
      * 256-byte buffer using a seqlock. Reading it synchronously inside
      * navigator.getGamepads() keeps 60/120 Hz polling in lockstep with input. */
-    function syncAllSlotsFromShm() {
+    function syncSlotFromShm(idx) {
       if (!shmU32 || !shmF32 || shmU32.length < 64) return;
 
-      for (var idx = 0; idx < 4; idx++) {
-        var base = idx * 16;
+      var base = idx * 16;
 
-        for (var attempt = 0; attempt < 3; attempt++) {
-          var s1 = shmU32[base];
-          if ((s1 & 1) !== 0) continue;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var s1 = shmU32[base];
+        if ((s1 & 1) !== 0) continue;
 
-          var change = shmU32[base + 9];
-          if (change === lastShmChange[idx] && gpSlots[idx]) break;
-          var conn = shmU32[base + 1];
-          if (change === 0 && !conn && !gpSlots[idx]) break;
+        var change = shmU32[base + 9];
+        if (change === lastShmChange[idx] && gpSlots[idx]) break;
+        var conn = shmU32[base + 1];
+        if (change === 0 && !conn && !gpSlots[idx]) break;
 
-          var mask = shmU32[base + 2];
-          var lt = shmF32[base + 3];
-          var rt = shmF32[base + 4];
-          var lx = shmF32[base + 5];
-          var ly = shmF32[base + 6];
-          var rx = shmF32[base + 7];
-          var ry = shmF32[base + 8];
-          var s2 = shmU32[base];
+        var mask = shmU32[base + 2];
+        var lt = shmF32[base + 3];
+        var rt = shmF32[base + 4];
+        var lx = shmF32[base + 5];
+        var ly = shmF32[base + 6];
+        var rx = shmF32[base + 7];
+        var ry = shmF32[base + 8];
+        var s2 = shmU32[base];
 
-          if (s1 === s2 && (s2 & 1) === 0) {
-            lastShmChange[idx] = change;
-            applySnapshot(idx, conn, mask, lt, rt, lx, ly, rx, ry);
-            break;
-          }
+        if (s1 === s2 && (s2 & 1) === 0) {
+          lastShmChange[idx] = change;
+          applySnapshot(idx, conn, mask, lt, rt, lx, ly, rx, ry);
+          break;
         }
       }
     }
 
-    function theBoxGetGamepads() {
-      if (shmU32 && shmF32) syncAllSlotsFromShm();
+    function syncAllSlotsFromShm() {
+      if (!shmU32 || !shmF32 || shmU32.length < 64) return;
 
+      for (var idx = 0; idx < 4; idx++) syncSlotFromShm(idx);
+    }
+
+    function theBoxGetGamepads() {
       var nativeList = readNativeGamepads();
+
+      if (shmU32 && shmF32) {
+        for (var s = 0; s < 4; s++) {
+          if (!hasNativeGamepadAt(nativeList, s)) syncSlotFromShm(s);
+        }
+      }
+
+      var hasBridge = false;
+      for (var b = 0; b < 4; b++) {
+        if (!hasNativeGamepadAt(nativeList, b) && gpSlots[b] && gpSlots[b].connected) {
+          hasBridge = true;
+          break;
+        }
+      }
+
+      if (!hasBridge) {
+        if (nativeList) return nativeList;
+        return EMPTY_GAMEPADS;
+      }
+
       var len = Math.max(4, nativeList && typeof nativeList.length === 'number' ? nativeList.length : 0);
-      var out = [];
+      var out = new Array(len);
 
       for (var i = 0; i < len; i++) {
         if (hasNativeGamepadAt(nativeList, i)) {
