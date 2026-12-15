@@ -1097,7 +1097,7 @@
       '</div>',
 
       '<div class="hud hidden" id="hud">',
-      '  <div class="hud-row"><span>FPS</span><b id="hudFps">—</b></div>',
+      '  <div class="hud-row"><span title="FPS del vídeo recibido (stream), no del render del juego">FPS vídeo</span><b id="hudFps">—</b></div>',
       '  <div class="hud-row"><span>Bitrate</span><b id="hudBitrate">—</b></div>',
       '  <div class="hud-row"><span>RTT</span><b id="hudRtt">—</b></div>',
       '  <div class="hud-row"><span>Pérdida</span><b id="hudLoss">—</b></div>',

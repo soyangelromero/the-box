@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Optimized `navigator.getGamepads()` (native pads first, no per-frame allocations when the bridge is idle, cached button masks) and added a Better xCloud fetch fast path.
 - Propagated the configured priority to WebView2 helper processes while streaming (capped at AboveNormal; idle helpers untouched).
 - Improved blocked-telemetry CORS for credentialed requests, cached the WebView2 environment, disabled zoom/general autofill/SmartScreen reputation checks, and removed duplicate telemetry host filters.
+- Relabelled the HUD frame-rate row to "FPS vídeo" (with a tooltip) so it is clear it reports the received WebRTC stream rate, not the game's internal render rate.
 
 ## [0.1.0] - 2026-12-08
 
