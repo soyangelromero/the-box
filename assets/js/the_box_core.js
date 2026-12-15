@@ -420,15 +420,32 @@
     return null;
   }
 
-  function patchLoginResponse(resp, cfg) {
-    if (!resp || !resp.ok) return resp;
+  function allowsJsonResponse(resp) {
     var ct = '';
     try {
       ct = resp.headers.get('content-type') || '';
     } catch (e) {
       ct = '';
     }
-    if (ct && ct.toLowerCase().indexOf('json') < 0) return resp;
+    return !ct || ct.toLowerCase().indexOf('json') >= 0;
+  }
+
+  function reportRegions(regions) {
+    var mapped = [];
+    for (var i = 0; i < regions.length; i++) {
+      var r = regions[i] || {};
+      mapped.push({
+        name: r.name || '',
+        base_uri: r.baseUri || '',
+        is_default: !!r.isDefault
+      });
+    }
+    sendIpc({ cmd: 'discovered_regions', regions: mapped });
+  }
+
+  function patchLoginResponse(resp, cfg) {
+    if (!resp || !resp.ok) return resp;
+    if (!allowsJsonResponse(resp)) return resp;
 
     return resp
       .clone()
@@ -440,16 +457,7 @@
         var changed = false;
 
         if (regions) {
-          var mapped = [];
-          for (var i = 0; i < regions.length; i++) {
-            var r = regions[i] || {};
-            mapped.push({
-              name: r.name || '',
-              base_uri: r.baseUri || '',
-              is_default: !!r.isDefault
-            });
-          }
-          sendIpc({ cmd: 'discovered_regions', regions: mapped });
+          reportRegions(regions);
 
           var chosen = pickRegion(regions, cfg.preferred_region);
           if (chosen) {
@@ -474,13 +482,7 @@
 
   function patchEmeraldExperimentationResponse(resp, territory) {
     if (!resp || !resp.ok || !territory) return resp;
-    var ct = '';
-    try {
-      ct = resp.headers.get('content-type') || '';
-    } catch (e) {
-      ct = '';
-    }
-    if (ct && ct.toLowerCase().indexOf('json') < 0) return resp;
+    if (!allowsJsonResponse(resp)) return resp;
 
     return resp
       .clone()
@@ -509,13 +511,7 @@
   function observeLoginResponsePassive(resp) {
     if (!resp || !resp.ok || resp.bodyUsed) return;
 
-    var ct = '';
-    try {
-      ct = resp.headers.get('content-type') || '';
-    } catch (e) {
-      ct = '';
-    }
-    if (ct && ct.toLowerCase().indexOf('json') < 0) return;
+    if (!allowsJsonResponse(resp)) return;
 
     try {
       resp
@@ -524,16 +520,7 @@
         .then(function (obj) {
           if (!obj || typeof obj !== 'object') return;
           if (obj.offeringSettings && Array.isArray(obj.offeringSettings.regions)) {
-            var mapped = [];
-            for (var i = 0; i < obj.offeringSettings.regions.length; i++) {
-              var r = obj.offeringSettings.regions[i] || {};
-              mapped.push({
-                name: r.name || '',
-                base_uri: r.baseUri || '',
-                is_default: !!r.isDefault
-              });
-            }
-            sendIpc({ cmd: 'discovered_regions', regions: mapped });
+            reportRegions(obj.offeringSettings.regions);
           }
           if (obj.gsToken) window.__THE_BOX_GS_TOKEN__ = obj.gsToken;
         })

@@ -136,7 +136,6 @@
     discovered: [],
     memory: null,
     bxStatus: { installed: false, version: '', path: '', updating: false, last_error: '' },
-    fullscreen: false,
     synced: false,
     streamActive: false,
     hudVisible: false
@@ -242,7 +241,6 @@
         if (Array.isArray(ev.discovered_regions)) state.discovered = ev.discovered_regions;
         if (ev.memory) state.memory = ev.memory;
         if (ev.bx_status) state.bxStatus = assign({}, state.bxStatus, ev.bx_status);
-        state.fullscreen = !!ev.is_fullscreen;
         state.synced = true;
         state.cfg = nextCfg;
         syncRuntimeConfig(state.cfg, state.bypassIp);
@@ -744,12 +742,15 @@
     return cfg;
   }
 
-  function saveAll() {
-    var cfg = collectConfig();
+  function applyDraft(cfg) {
     state.cfg = cfg;
     panelDirty = false;
     syncBitrateControl(cfg.portal_mode, cfg.max_video_bitrate_kbps, false);
     ipc({ cmd: 'update_config', config: cfg, reload: true });
+  }
+
+  function saveAll() {
+    applyDraft(collectConfig());
   }
 
   function useRegion(name) {
@@ -765,10 +766,7 @@
     // Apply the full draft so pending edits in other fields are not lost.
     var cfg = collectConfig();
     cfg.preferred_region = resolved;
-    state.cfg = cfg;
-    panelDirty = false;
-    syncBitrateControl(cfg.portal_mode, cfg.max_video_bitrate_kbps, false);
-    ipc({ cmd: 'update_config', config: cfg, reload: true });
+    applyDraft(cfg);
   }
 
   /* ------------------------------------------------------------------ *

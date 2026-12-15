@@ -1,6 +1,6 @@
 //! Download, cache and inject the Better xCloud userscript.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use ureq::config::Config;
 use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::Agent;
 
+use crate::atomic_file::{tmp_path, write_atomic};
 use crate::ipc::BxScriptStatus;
 
 /// GitHub API endpoint used to discover the latest release.
@@ -318,22 +319,6 @@ fn fetch_release(agent: &Agent) -> Result<(String, String), String> {
     Ok((version, download_url))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = tmp_path(path);
-    std::fs::write(&tmp, bytes)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_owned();
-    os.push(".tmp");
-    PathBuf::from(os)
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -344,6 +329,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir() -> PathBuf {

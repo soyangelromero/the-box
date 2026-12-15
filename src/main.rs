@@ -32,6 +32,7 @@
 //! buffer is released. Network and memory helpers use short-lived threads and
 //! return their results through the event proxy.
 
+mod atomic_file;
 mod bx_updater;
 mod config;
 mod gamepad;
@@ -461,6 +462,32 @@ fn apply_config_update(
     }
 }
 
+fn switch_portal(
+    state: &mut AppState,
+    mode: PortalMode,
+    webview: &WebView,
+    net_controller: &mut WebViewNetController,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    let mut next = state.config.clone();
+    next.portal_mode = mode;
+    apply_config_update(
+        state,
+        next,
+        PostConfigAction::NavigateTarget,
+        false,
+        webview,
+        net_controller,
+        proxy,
+    );
+}
+
+fn quit_app(gamepad_bridge: &gamepad::GamepadBridge, control_flow: &mut ControlFlow) {
+    gamepad_bridge.shutdown();
+    win_opt::set_prevent_sleep(false);
+    *control_flow = ControlFlow::Exit;
+}
+
 fn toggle_fullscreen(state: &mut AppState, window: &tao::window::Window, webview: &WebView) {
     state.is_fullscreen = !state.is_fullscreen;
     if state.is_fullscreen {
@@ -631,9 +658,7 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                gamepad_bridge.shutdown();
-                win_opt::set_prevent_sleep(false);
-                *control_flow = ControlFlow::Exit;
+                quit_app(&gamepad_bridge, control_flow);
             }
             // Suspend WebView2 while minimized to save CPU/RAM at idle, but
             // never while streaming, and resume it when the window is restored.
@@ -891,9 +916,7 @@ fn main() {
                             }
                         }
                         IpcRequest::CloseApp => {
-                            gamepad_bridge.shutdown();
-                            win_opt::set_prevent_sleep(false);
-                            *control_flow = ControlFlow::Exit;
+                            quit_app(&gamepad_bridge, control_flow);
                         }
                     }
                 }
@@ -927,31 +950,13 @@ fn main() {
                             }
                             send_host_event(&webview, &HostEvent::TogglePanel);
                         }
-                        TrayAction::SwitchToPlayXbox => {
-                            let mut next = state.config.clone();
-                            next.portal_mode = PortalMode::PlayXbox;
-                            apply_config_update(
-                                &mut state,
-                                next,
-                                PostConfigAction::NavigateTarget,
-                                false,
-                                &webview,
-                                &mut net_controller,
-                                &proxy,
-                            );
-                        }
-                        TrayAction::SwitchToClassicBx => {
-                            let mut next = state.config.clone();
-                            next.portal_mode = PortalMode::ClassicBetterXcloud;
-                            apply_config_update(
-                                &mut state,
-                                next,
-                                PostConfigAction::NavigateTarget,
-                                false,
-                                &webview,
-                                &mut net_controller,
-                                &proxy,
-                            );
+                        TrayAction::SwitchToPlayXbox | TrayAction::SwitchToClassicBx => {
+                            let mode = if action == TrayAction::SwitchToPlayXbox {
+                                PortalMode::PlayXbox
+                            } else {
+                                PortalMode::ClassicBetterXcloud
+                            };
+                            switch_portal(&mut state, mode, &webview, &mut net_controller, &proxy);
                         }
                         TrayAction::ToggleFullscreen => {
                             toggle_fullscreen(&mut state, &window, &webview);
@@ -964,9 +969,7 @@ fn main() {
                             let _ = webview.evaluate_script("location.reload();");
                         }
                         TrayAction::Quit => {
-                            gamepad_bridge.shutdown();
-                            win_opt::set_prevent_sleep(false);
-                            *control_flow = ControlFlow::Exit;
+                            quit_app(&gamepad_bridge, control_flow);
                         }
                     }
                 }

@@ -289,13 +289,7 @@ impl AppConfig {
 
         let json = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let tmp = tmp_path(path);
-        std::fs::write(&tmp, json)?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        crate::atomic_file::write_atomic(path, json.as_bytes())
     }
 
     /// Writes the configuration to [`config_file_path`].
@@ -369,12 +363,6 @@ fn percent_encode_component(value: &str) -> String {
         }
     }
     out
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_owned();
-    os.push(".tmp");
-    PathBuf::from(os)
 }
 
 #[cfg(test)]
