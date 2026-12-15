@@ -60,6 +60,15 @@ use crate::webview_net::{NetInterceptState, WebViewNetController};
 const BX_BRIDGE_JS: &str = include_str!("../assets/js/bx_bridge.js");
 const THE_BOX_CORE_JS: &str = include_str!("../assets/js/the_box_core.js");
 const OVERLAY_UI_JS: &str = include_str!("../assets/js/overlay_ui.js");
+const SPLASH_HTML: &str = include_str!("../assets/splash.html");
+
+/// Delay before following the classic-portal `/migration/clear` redirect.
+///
+/// Navigating there in the same instant the `play.xbox.com` bounce is
+/// cancelled leaves the request stalled for ~60 s in WebView2. Letting the
+/// cancellation settle first makes the whole redirect chain finish in ~3 s.
+const CLASSIC_MIGRATION_DELAY_MS: u64 = 500;
+
 const MAX_SCREENSHOT_B64_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_WINDOW_TITLE: &str = "The Box — Xbox Cloud Gaming & Remote Play";
 
@@ -405,10 +414,10 @@ fn main() {
     let chromium_args = webview_net::build_chromium_args(initial_config.low_latency_flags);
 
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_url("about:blank")
+        .with_html(SPLASH_HTML)
         .with_additional_browser_args(chromium_args)
         .with_devtools(cfg!(debug_assertions))
-        .with_background_color((16, 16, 16, 255))
+        .with_background_color((15, 17, 21, 255))
         .with_ipc_handler(move |request| {
             let origin = request.uri().to_string();
             if !is_allowed_ipc_origin(&origin) {
@@ -436,7 +445,21 @@ fn main() {
             classic_migration_url: Some(initial_config.classic_migration_url()),
         },
         std::sync::Arc::new(move |url: String| {
-            let _ = redirect_proxy.send_event(UserEvent::NavigateTarget(url));
+            if url.contains("/migration/clear") {
+                // Navigating to /migration/clear in the same instant the
+                // play.xbox.com navigation is cancelled leaves the request
+                // stalled for ~60 s in WebView2. Letting the cancel settle
+                // first makes the redirect complete in milliseconds.
+                let delayed = redirect_proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        CLASSIC_MIGRATION_DELAY_MS,
+                    ));
+                    let _ = delayed.send_event(UserEvent::NavigateTarget(url));
+                });
+            } else {
+                let _ = redirect_proxy.send_event(UserEvent::NavigateTarget(url));
+            }
         }),
     )
     .expect("No se pudieron registrar los hooks nativos de WebView2");
