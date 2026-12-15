@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Deduplicated atomic file writes in `config.rs` and `bx_updater.rs`, portal switching and shutdown handling in `main.rs`, the panel save flow in `overlay_ui.js`, and response/region helpers in `the_box_core.js`.
 - Removed unused `fullscreen` state from the overlay UI.
+- Refreshed the README and technical guides with an illustrated panel walkthrough and a sample stats HUD.
 - Synchronized the application version to 0.1.4.
 
 ## [0.1.3] - 2026-12-14

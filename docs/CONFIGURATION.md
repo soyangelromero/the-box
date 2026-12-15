@@ -1,43 +1,83 @@
-# Configuration reference
+# Configuration
 
-The Box stores its settings in:
+[README](../README.md) / Configuration
 
+Press **F9** to edit settings. Save between sessions because applying a change can reload the portal.
+Choosing a region from a results row saves the entire draft, including edits on other tabs.
+The HUD toggle saves immediately without reloading or applying pending edits.
+
+## Edit the file
+
+Close The Box before editing `%LOCALAPPDATA%\the-box\config.json`. Save as UTF-8 and reopen the app.
+A byte order mark is accepted. The app writes the file when you save settings.
+
+Missing keys inherit their defaults. If the file is unreadable, contains malformed JSON or
+uses an invalid enum value, the app loads **all defaults**. Keep a backup before replacing the file.
+
+This minimal example uses the normal network location, an English portal and an automatic bitrate cap.
+Merge the keys into your existing file to keep other preferences.
+
+```json
+{
+  "site_locale": "en-US",
+  "bypass_country": "off",
+  "preferred_region": "default",
+  "max_video_bitrate_kbps": 0
+}
 ```
-%LOCALAPPDATA%\the-box\config.json
-```
 
-The file is created on first run. The in-app panel (`F9`) writes it automatically; manual edits are picked up on the next start. A UTF-8 BOM is tolerated, and a missing or invalid file falls back to the defaults below.
+## Portal and location
 
-## Fields
+| Key | Default | Accepted values and effect |
+| --- | --- | --- |
+| `portal_mode` | `"play_xbox"` | `"play_xbox"` for the modern portal or `"classic_better_xcloud"` for the classic portal with Better xCloud. |
+| `site_locale` | `"es-ES"` | Portal URL locale, such as `"en-US"`. The panel stays in Spanish. |
+| `bypass_country` | `"us"` | `"off"`, `"us"`, `"br"`, `"jp"`, `"kr"`, `"pl"` or `"custom"`. Controls the country override on selected requests. |
+| `custom_bypass_ip` | `""` | Plain IPv4 or IPv6 address for `"custom"`. A hostname, a port or an invalid address disables the override. |
+| `preferred_region` | `"default"` | Let Xbox choose or request a [region ID](../src/regions.rs) such as `"EastUS"` or `"ChileCentral"` when offered. |
+| `stream_locale` | `"default"` | Leave the stream language to the service or request a locale such as `"en-US"`. |
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `portal_mode` | `"play_xbox"` \| `"classic_better_xcloud"` | `"play_xbox"` | Portal loaded in the webview. |
-| `site_locale` | string | `"es-ES"` | Locale inserted into the portal URL (for example `en-US`). Invalid values fall back to `es-ES`. |
-| `bypass_country` | `"off"` \| `"us"` \| `"br"` \| `"jp"` \| `"kr"` \| `"pl"` \| `"custom"` | `"us"` | Bypass server used for the `X-Forwarded-For` header. |
-| `custom_bypass_ip` | string | `""` | IPv4/IPv6 address used when `bypass_country` is `"custom"`. |
-| `preferred_region` | string | `"default"` | Azure streaming region ID (for example `"ChileCentral"`), or `"default"` to let the portal choose. |
-| `stream_resolution` | `"auto"` \| `"p720"` \| `"p1080"` \| `"p1080_hq"` | `"p1080_hq"` | Requested cloud streaming resolution. |
-| `remote_play_resolution` | `"auto"` \| `"p720"` \| `"p1080"` \| `"p1080_hq"` | `"p1080"` | Requested Remote Play resolution. |
-| `stream_locale` | string | `"default"` | Streaming locale, or `"default"` to keep the account/portal locale. |
-| `max_video_bitrate_kbps` | integer | `0` | Maximum video bitrate in kbps. `0` means automatic (portal default). In classic (Better xCloud) mode values are clamped to 15360 kbps. |
-| `codec_profile` | `"default"` \| `"high"` \| `"low"` | `"high"` | H.264 profile preference applied to the SDP. |
-| `prefer_ipv6` | boolean | `false` | Prefer IPv6 ICE candidates for cloud streaming. |
-| `remote_play_prefer_ipv6` | boolean | `false` | Prefer IPv6 ICE candidates for Remote Play. |
-| `native_mkb_mode` | `"default"` \| `"on"` \| `"off"` | `"default"` | Native mouse/keyboard handling for cloud games. |
-| `enable_vibration` | boolean | `true` | Enable controller rumble. |
-| `block_telemetry` | boolean | `true` | Block known telemetry hosts before they leave WebView2. |
-| `show_stats_hud` | boolean | `false` | Show the WebRTC statistics HUD when a stream starts. |
-| `prevent_sleep` | boolean | `true` | Prevent the display/system from sleeping during a stream. |
-| `process_priority` | `"normal"` \| `"above_normal"` \| `"high"` | `"above_normal"` | Process priority class requested for `the-box.exe`. |
-| `auto_update_bx` | boolean | `true` | Check for and refresh the cached Better xCloud userscript automatically on a ~24 h cadence (`auto_update_due`); updates are deferred while a stream is active. |
-| `low_latency_flags` | boolean | `true` | Add GPU/hardware-overlay Chromium switches. Requires an app restart. |
+A country override can affect the catalog. A preferred region selects a streaming endpoint.
+Neither setting changes your network route. Availability depends on the service and account.
 
-## Notes
+The app trims `site_locale` and accepts 2 to 16 ASCII letters, digits or hyphens.
+Other values fall back to `es-ES` when building the URL.
+Changing the portal, site locale, bypass country or custom IP clears the previous territory cookie.
 
-- Changing `portal_mode`, `site_locale`, `bypass_country` or `custom_bypass_ip` reloads or navigates the webview and clears the stale `territory` cookie.
-- The `territory` cookie is session-scoped and is also cleared at startup. It only exists to let the server pick the catalogue region from the spoofed IP.
-- `custom_bypass_ip` must contain a plain IP address, not a hostname or a port.
-- The release profile uses `strip = true` and `panic = "abort"`; there is intentionally no crash reporter.
-- Configuration changes from the panel are saved with confirmation and rolled back if writing fails; a diff of the effective settings is sent to the HUD.
-- Legacy data-directory migration is retried on each launch until it succeeds or the old directory no longer exists.
+## Video and connectivity
+
+| Key | Default | Accepted values and effect |
+| --- | --- | --- |
+| `stream_resolution` | `"p1080_hq"` | Cloud video request. Choose `"auto"`, `"p720"`, `"p1080"` or `"p1080_hq"`. |
+| `remote_play_resolution` | `"p1080"` | Same choices for your console. Classic mode maps Remote Play `"auto"` to 1080p. |
+| `max_video_bitrate_kbps` | `0` | Nonnegative integer in kbps. Zero leaves bitrate automatic. The panel caps input at 25,000 in modern mode and 15,360 in classic mode. |
+| `codec_profile` | `"high"` | H.264 preference. Choose `"default"`, `"high"` or `"low"`. |
+| `prefer_ipv6` | `false` | Prefer IPv6 connection candidates for cloud games. |
+| `remote_play_prefer_ipv6` | `false` | Prefer IPv6 connection candidates for Remote Play. |
+
+Resolution and bitrate are requests. Press **Ctrl + Shift + S** to see the actual incoming stream.
+
+## Input and performance
+
+Use JSON booleans (`true` or `false`) without quotes for the switches below.
+
+| Key | Default | Accepted values and effect |
+| --- | --- | --- |
+| `native_mkb_mode` | `"default"` | Native mouse and keyboard preference. Choose `"default"`, `"on"` or `"off"`. Game support varies. |
+| `enable_vibration` | `true` | Allow controller rumble. |
+| `show_stats_hud` | `false` | Display the WebRTC statistics overlay. |
+| `prevent_sleep` | `true` | Keep the display and system awake during streaming. |
+| `process_priority` | `"above_normal"` | Windows host priority. Choose `"normal"`, `"above_normal"` or `"high"`. |
+| `low_latency_flags` | `true` | Enable extra Chromium GPU and overlay switches. **Restart the app** to apply changes. |
+| `block_telemetry` | `true` | Block known telemetry hosts. Modern mode allows Iris for the home page layout. |
+| `auto_update_bx` | `true` | Check for a stale Better xCloud cache in classic mode at startup and when applying settings. |
+
+## Better xCloud updates
+
+Classic mode downloads a missing or invalid script even with automatic updates off.
+With updates enabled, a refresh is due after 24 hours or when metadata is missing or mismatched.
+You can also request an update from the Performance tab. If a stream is active, the app waits
+until it ends before reloading the classic portal.
+
+See the [configuration model](../src/config.rs) for defaults and the
+[architecture guide](ARCHITECTURE.md) for the save and reload sequence.
