@@ -26,6 +26,28 @@
   if (window.__THE_BOX_BX_BRIDGE_INSTALLED__) return;
   window.__THE_BOX_BX_BRIDGE_INSTALLED__ = true;
 
+  /* wry destroys the native window when a page calls window.close(). On the
+   * top-level portal window keep that under the user's control (X button /
+   * tray Quit) so a stream error or an "exit stream" action cannot shut the
+   * desktop app down. Auth pages are excluded because the login flow may
+   * legitimately close its window. */
+  var pathNow = String(location.pathname || '');
+  if (!window.opener && pathNow.indexOf('/auth/') === -1 && pathNow.indexOf('/oauth') === -1) {
+    try {
+      Object.defineProperty(window, 'close', {
+        configurable: true,
+        writable: true,
+        value: function () {}
+      });
+    } catch (e) {
+      try {
+        window.close = function () {};
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+  }
+
   var initialCfg = window.__THE_BOX_CONFIG__;
   var hasConfig = !!(initialCfg && typeof initialCfg === 'object');
   if (!hasConfig) {

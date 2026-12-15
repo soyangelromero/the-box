@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Reduced WebView2 overhead by disabling the spare renderer (`SpareRendererForSitePerProcess`) and component extensions with background pages.
 - Reduced XInput polling overhead during gameplay: window focus is checked every ~32 ms and disconnected secondary controller slots are probed every ~128 ms.
+- Blocked page-initiated `window.close()` on the top-level portal window so a stream error or "exit stream" action cannot shut down the desktop app.
 
 ## [0.1.0] - 2026-12-08
 
