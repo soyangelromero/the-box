@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-14
+
+### Added
+
+- Added a gamepad shared-memory handshake (`gamepad_shm_ready`) and an IPC fallback that delivers controller snapshots through the WebView2 message channel when shared-buffer delivery fails.
+- Added a startup and splash-screen watchdog so a stalled initial page or script registration cannot leave the app stuck.
+- Added stream launch state tracking with a watchdog and a grace period for transient WebRTC `disconnected` states.
+- Added validated Better xCloud cache loading and `auto_update_due` so `auto_update_bx` checks for updates on a ~24 h cadence.
+- Added retryable legacy data-directory migration so a failed move can be attempted again on the next launch.
+- Added config-save confirmation with rollback and a config diff for the HUD; added `TogglePanel` window restoration and real-result WebView2 suspension/resume handling.
+- Added vibration start-delay and deduplication handling, Remote Play `listConsoles` timeouts and error reporting, concurrent region searches, effective maximum-bitrate clamping, and key-repeat handling for shortcuts.
+- Added multi-stream statistics collection, duplicate XHR handling, millisecond-precision screenshot names, background tasks, and a single native shared redirect budget (12 redirects per 90 s).
+- Added a release workflow version check against the Git tag and a SHA-256 checksum file (`the-box.exe.sha256`) attached to GitHub releases.
+
+### Changed
+
+- Deferred Better xCloud updates while a stream is active.
+- `max_video_bitrate_kbps` is now clamped to 15360 kbps in classic (Better xCloud) mode.
+- Synchronized the application version to 0.1.3.
+
+### Fixed
+
+- Fixed WebView2 suspension state tracking to follow the real `TrySuspend` result and resume cleanly when the window is restored.
+- Fixed the classic-portal redirect guard so the native Rust limiter is the single shared budget instead of duplicating the opt-out logic in JavaScript.
+- Fixed bundle registration so its callback always resolves, even when registration fails or is superseded.
+
+## [0.1.2] - 2026-12-14
+
 ### Changed
 
 - Reduced WebView2 overhead by disabling the spare renderer (`SpareRendererForSitePerProcess`) and component extensions with background pages.

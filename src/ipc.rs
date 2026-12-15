@@ -106,6 +106,11 @@ pub enum IpcRequest {
         /// Notification text.
         message: String,
     },
+    /// Reports whether the shared gamepad buffer handshake succeeded.
+    GamepadShmReady {
+        /// Whether the page received the shared buffer.
+        ready: bool,
+    },
     /// Trigger or stop native XInput dual-rumble vibration on a controller slot.
     GamepadRumble {
         /// Controller slot index (`0..4`).
@@ -270,6 +275,7 @@ mod tests {
             r#"{"cmd":"discovered_regions","regions":[{"name":"East US","base_uri":"https://eus.example","is_default":true}]}"#,
             r#"{"cmd":"stream_state_changed","active":true,"title":"Halo","mode":"cloud"}"#,
             r#"{"cmd":"bx_notification","level":"info","message":"hola"}"#,
+            r#"{"cmd":"gamepad_shm_ready","ready":true}"#,
             r#"{"cmd":"gamepad_rumble","index":0,"strong":0.8,"weak":0.4,"duration_ms":200,"start_delay_ms":0}"#,
             r#"{"cmd":"close_app"}"#,
         ];

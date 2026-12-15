@@ -414,6 +414,14 @@ fn motor_speed(strength: f32) -> u16 {
     (strength.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
+/// Returns `true` only when shared memory is mapped and marked ready.
+///
+/// When the consumer cannot safely read the shared buffer it clears the ready
+/// flag so the worker falls back to full IPC snapshots.
+fn use_shm_fast_path(has_shm: bool, shm_ready: bool) -> bool {
+    has_shm && shm_ready
+}
+
 fn apply_rumble(index: u32, left: u16, right: u16) {
     let vibration = XINPUT_VIBRATION {
         wLeftMotorSpeed: left,
@@ -468,6 +476,7 @@ struct RumbleSlot {
 struct Worker {
     main_hwnd: isize,
     shm: Option<GamepadShmView>,
+    shm_ready: Arc<AtomicBool>,
     on_event: Box<dyn Fn(GamepadMessage) + Send>,
     streaming: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -514,7 +523,9 @@ impl Worker {
                 self.tick_rumble();
             }
 
-            let sleep_ms = match (any_connected, foreground, streaming, self.shm.is_some()) {
+            let fast_shm =
+                use_shm_fast_path(self.shm.is_some(), self.shm_ready.load(Ordering::Relaxed));
+            let sleep_ms = match (any_connected, foreground, streaming, fast_shm) {
                 (false, _, _, _) => 500,
                 (true, false, _, _) => 50,
                 (true, true, true, true) => 8,
@@ -630,6 +641,13 @@ impl Worker {
                     apply_rumble(slot as u32, left, right);
                     rumble.end_at = rumble_deadline(now, request.duration_ms);
                 } else {
+                    // Stop any currently running effect while waiting for the
+                    // delayed request so the motors do not keep spinning.
+                    if rumble.active {
+                        apply_rumble(slot as u32, 0, 0);
+                        rumble.active = false;
+                        rumble.end_at = None;
+                    }
                     rumble.pending = Some((
                         now + Duration::from_millis(u64::from(request.start_delay_ms)),
                         left,
@@ -692,15 +710,22 @@ impl Worker {
     /// rebuild its `Gamepad` objects. Without shared memory every snapshot is
     /// posted as a fallback wire message.
     fn emit_snapshot(&self, snapshot: GamepadSnapshot, notify_connection: bool) {
-        if let Some(shm) = &self.shm {
-            shm.write_slot(&snapshot);
-            if notify_connection {
-                (self.on_event)(GamepadMessage::ConnectionChanged {
-                    index: snapshot.index,
-                    connected: snapshot.connected,
-                });
+        let fast_shm =
+            use_shm_fast_path(self.shm.is_some(), self.shm_ready.load(Ordering::Relaxed));
+
+        if fast_shm {
+            if let Some(shm) = &self.shm {
+                shm.write_slot(&snapshot);
+                if notify_connection {
+                    (self.on_event)(GamepadMessage::ConnectionChanged {
+                        index: snapshot.index,
+                        connected: snapshot.connected,
+                    });
+                }
             }
         } else {
+            // The fallback snapshot carries the connection state itself, so
+            // transitions do not need a separate message.
             (self.on_event)(GamepadMessage::FallbackSnapshot(snapshot));
         }
     }
@@ -745,6 +770,7 @@ pub struct GamepadBridge {
     streaming: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     resync: Arc<AtomicBool>,
+    shm_ready: Arc<AtomicBool>,
     requests: Arc<Mutex<[RumbleRequest; SLOT_COUNT]>>,
     wake: Arc<(Mutex<u64>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -765,12 +791,14 @@ impl GamepadBridge {
         let streaming = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let resync = Arc::new(AtomicBool::new(false));
+        let shm_ready = Arc::new(AtomicBool::new(true));
         let requests = Arc::new(Mutex::new([RumbleRequest::default(); SLOT_COUNT]));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let worker = Worker {
             main_hwnd,
             shm,
+            shm_ready: Arc::clone(&shm_ready),
             on_event: Box::new(on_event),
             streaming: Arc::clone(&streaming),
             stop: Arc::clone(&stop),
@@ -792,6 +820,7 @@ impl GamepadBridge {
             streaming,
             stop,
             resync,
+            shm_ready,
             requests,
             wake,
             worker: Mutex::new(handle),
@@ -803,6 +832,11 @@ impl GamepadBridge {
     pub fn set_streaming(&self, active: bool) {
         self.streaming.store(active, Ordering::Relaxed);
         notify_wake(&self.wake);
+    }
+
+    /// Switches between the shared-memory fast path and the IPC fallback.
+    pub fn set_shm_ready(&self, ready: bool) {
+        self.shm_ready.store(ready, Ordering::Relaxed);
     }
 
     /// Forces the next poll to re-emit every connected pad even if unchanged.
@@ -1108,6 +1142,14 @@ mod tests {
         assert_eq!(motor_speed(-0.5), 0);
         assert_eq!(motor_speed(2.0), 65535);
         assert_eq!(motor_speed(0.5), 32768);
+    }
+
+    #[test]
+    fn shared_memory_fast_path_requires_mapping_and_ready_flag() {
+        assert!(use_shm_fast_path(true, true));
+        assert!(!use_shm_fast_path(true, false));
+        assert!(!use_shm_fast_path(false, true));
+        assert!(!use_shm_fast_path(false, false));
     }
 
     #[test]

@@ -20,7 +20,7 @@ The file is created on first run. The in-app panel (`F9`) writes it automaticall
 | `stream_resolution` | `"auto"` \| `"p720"` \| `"p1080"` \| `"p1080_hq"` | `"p1080_hq"` | Requested cloud streaming resolution. |
 | `remote_play_resolution` | `"auto"` \| `"p720"` \| `"p1080"` \| `"p1080_hq"` | `"p1080"` | Requested Remote Play resolution. |
 | `stream_locale` | string | `"default"` | Streaming locale, or `"default"` to keep the account/portal locale. |
-| `max_video_bitrate_kbps` | integer | `0` | Maximum video bitrate in kbps. `0` means automatic (portal default). |
+| `max_video_bitrate_kbps` | integer | `0` | Maximum video bitrate in kbps. `0` means automatic (portal default). In classic (Better xCloud) mode values are clamped to 15360 kbps. |
 | `codec_profile` | `"default"` \| `"high"` \| `"low"` | `"high"` | H.264 profile preference applied to the SDP. |
 | `prefer_ipv6` | boolean | `false` | Prefer IPv6 ICE candidates for cloud streaming. |
 | `remote_play_prefer_ipv6` | boolean | `false` | Prefer IPv6 ICE candidates for Remote Play. |
@@ -30,7 +30,7 @@ The file is created on first run. The in-app panel (`F9`) writes it automaticall
 | `show_stats_hud` | boolean | `false` | Show the WebRTC statistics HUD when a stream starts. |
 | `prevent_sleep` | boolean | `true` | Prevent the display/system from sleeping during a stream. |
 | `process_priority` | `"normal"` \| `"above_normal"` \| `"high"` | `"above_normal"` | Process priority class requested for `the-box.exe`. |
-| `auto_update_bx` | boolean | `true` | Refresh the cached Better xCloud userscript automatically. |
+| `auto_update_bx` | boolean | `true` | Check for and refresh the cached Better xCloud userscript automatically on a ~24 h cadence (`auto_update_due`); updates are deferred while a stream is active. |
 | `low_latency_flags` | boolean | `true` | Add GPU/hardware-overlay Chromium switches. Requires an app restart. |
 
 ## Notes
@@ -39,3 +39,5 @@ The file is created on first run. The in-app panel (`F9`) writes it automaticall
 - The `territory` cookie is session-scoped and is also cleared at startup. It only exists to let the server pick the catalogue region from the spoofed IP.
 - `custom_bypass_ip` must contain a plain IP address, not a hostname or a port.
 - The release profile uses `strip = true` and `panic = "abort"`; there is intentionally no crash reporter.
+- Configuration changes from the panel are saved with confirmation and rolled back if writing fails; a diff of the effective settings is sent to the HUD.
+- Legacy data-directory migration is retried on each launch until it succeeds or the old directory no longer exists.

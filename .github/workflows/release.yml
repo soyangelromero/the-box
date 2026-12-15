@@ -23,11 +23,32 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw Cargo.toml
+          if ($manifest -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read package version from Cargo.toml"
+          }
+          $version = $Matches[1]
+          $expected = "v$version"
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $expected"
+          }
+
       - name: Build
         run: cargo build --release --locked
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/the-box.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  the-box.exe" | Out-File -FilePath target/release/the-box.exe.sha256 -Encoding ascii
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/the-box.exe
+          files: |
+            target/release/the-box.exe
+            target/release/the-box.exe.sha256
           generate_release_notes: true

@@ -175,9 +175,10 @@ pub fn app_data_dir() -> PathBuf {
 ///
 /// The move preserves the configuration, the WebView2 login session and the
 /// cached Better xCloud script. If the old directory is missing or the new one
-/// already exists, this is a no-op. Failure (for example, because an older
-/// build still holds the WebView2 profile open) is ignored: the app then starts
-/// with a fresh profile instead of refusing to launch.
+/// already exists without a pending migration, this is a no-op. Failure (for
+/// example, because an older build still holds the WebView2 profile open) is
+/// ignored: the app then starts with a fresh profile instead of refusing to
+/// launch, and retries the remaining entries on the next startup.
 pub fn migrate_legacy_data_dir() {
     let Some(local) = dirs::data_local_dir() else {
         return;
@@ -185,9 +186,53 @@ pub fn migrate_legacy_data_dir() {
     migrate_dir(&local.join("xcloud-rs"), &app_data_dir());
 }
 
+const MIGRATION_MARKER: &str = ".migration_pending";
+const LEGACY_ENTRIES: &[&str] = &["config.json", "scripts", "webview2"];
+
 fn migrate_dir(old: &Path, new: &Path) {
-    if !new.exists() && old.is_dir() {
-        let _ = std::fs::rename(old, new);
+    let marker = new.join(MIGRATION_MARKER);
+
+    if !old.is_dir() {
+        if marker.is_file() {
+            let _ = std::fs::remove_file(&marker);
+        }
+        return;
+    }
+
+    if !new.exists() {
+        if std::fs::rename(old, new).is_ok() {
+            return;
+        }
+        // The fast rename failed (for example, a legacy build is still
+        // holding files open). Leave a marker so later startups can retry.
+        if std::fs::create_dir_all(new).is_err() {
+            return;
+        }
+        let _ = std::fs::write(&marker, b"");
+        return;
+    }
+
+    if !marker.is_file() {
+        return;
+    }
+
+    // Retry: move only the legacy entries that are missing in the new folder,
+    // never overwriting data that already exists there.
+    let mut pending = false;
+    for name in LEGACY_ENTRIES {
+        let source = old.join(name);
+        let target = new.join(name);
+        if source.exists() && !target.exists() && std::fs::rename(&source, &target).is_err() {
+            // Keep the marker so the next launch can retry the locked entry.
+            pending = true;
+        }
+    }
+
+    // Drop the old directory if it is empty after the move. Clear the marker
+    // once nothing retryable remains so completed attempts are not repeated.
+    let _ = std::fs::remove_dir(old);
+    if !pending {
+        let _ = std::fs::remove_file(&marker);
     }
 }
 
@@ -547,6 +592,98 @@ mod tests {
         assert!(new.join("config.json").is_file());
         assert!(!old.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_retry_moves_missing_entries_and_clears_marker() {
+        let dir = temp_dir();
+        let old = dir.join("xcloud-rs");
+        let new = dir.join("the-box");
+        std::fs::create_dir_all(old.join("scripts")).unwrap();
+        std::fs::create_dir_all(old.join("webview2")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("config.json"), "{\"legacy\":true}").unwrap();
+        std::fs::write(old.join("scripts").join("bx.user.js"), "script").unwrap();
+        std::fs::write(old.join("webview2").join("profile"), "profile").unwrap();
+        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
+
+        migrate_dir(&old, &new);
+
+        assert_eq!(
+            std::fs::read_to_string(new.join("config.json")).unwrap(),
+            "{\"legacy\":true}"
+        );
+        assert!(new.join("scripts").join("bx.user.js").is_file());
+        assert!(new.join("webview2").join("profile").is_file());
+        assert!(!old.exists());
+        assert!(!new.join(MIGRATION_MARKER).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_retry_does_not_overwrite_existing_entries() {
+        let dir = temp_dir();
+        let old = dir.join("xcloud-rs");
+        let new = dir.join("the-box");
+        std::fs::create_dir_all(old.join("scripts")).unwrap();
+        std::fs::create_dir_all(new.join("scripts")).unwrap();
+        std::fs::write(old.join("config.json"), "old-config").unwrap();
+        std::fs::write(old.join("scripts").join("legacy.js"), "legacy").unwrap();
+        std::fs::write(old.join("webview2"), "legacy-profile").unwrap();
+        std::fs::write(new.join("config.json"), "new-config").unwrap();
+        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
+
+        migrate_dir(&old, &new);
+
+        assert_eq!(
+            std::fs::read_to_string(new.join("config.json")).unwrap(),
+            "new-config"
+        );
+        assert!(!new.join("scripts").join("legacy.js").exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("webview2")).unwrap(),
+            "legacy-profile"
+        );
+        assert!(!new.join(MIGRATION_MARKER).exists());
+        // Entries that could not be moved stay in the legacy folder untouched.
+        assert_eq!(
+            std::fs::read_to_string(old.join("config.json")).unwrap(),
+            "old-config"
+        );
+        assert!(old.join("scripts").join("legacy.js").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_retry_clears_stale_marker_when_old_is_gone() {
+        let dir = temp_dir();
+        let old = dir.join("xcloud-rs");
+        let new = dir.join("the-box");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
+
+        migrate_dir(&old, &new);
+
+        assert!(!new.join(MIGRATION_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_destination_without_marker_is_untouched() {
+        let dir = temp_dir();
+        let old = dir.join("xcloud-rs");
+        let new = dir.join("the-box");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("config.json"), "legacy").unwrap();
+
+        migrate_dir(&old, &new);
+
+        assert!(!new.join("config.json").exists());
+        assert!(old.join("config.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

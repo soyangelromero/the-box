@@ -29,26 +29,26 @@ The native host owns the window, configuration and operating-system integration.
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Application entry point, `tao` event loop, state machine, IPC dispatch, configuration updates, title/prevent-sleep handling. |
-| `src/config.rs` | `serde` configuration model, defaults, path helpers, UTF-8 BOM tolerant loading, validation/sanitisation of locales and custom IPs. |
+| `src/config.rs` | `serde` configuration model, defaults, path helpers, retryable legacy data-directory migration, UTF-8 BOM tolerant loading, validation/sanitisation of locales and custom IPs. |
 | `src/ipc.rs` | IPC request/host-event types, JSON (de)serialisation helpers, the document-start configuration bootstrap script, base64 decoding for screenshots. |
-| `src/webview_net.rs` | WebView2 hooks: network interception, header injection, telemetry blocking, cookie cleanup, shared-buffer creation, document-start script registration, Chromium flags. |
-| `src/gamepad.rs` | XInput polling thread, W3C Standard Gamepad mapping, vibration, focus handling, atomic shared-memory writer. |
+| `src/webview_net.rs` | WebView2 hooks: network interception, header injection, telemetry blocking, cookie cleanup, shared-buffer creation, document-start script registration, WebView2 suspension/resume, Chromium flags. |
+| `src/gamepad.rs` | XInput polling thread, W3C Standard Gamepad mapping, vibration scheduling, focus handling, atomic shared-memory writer with IPC fallback. |
 | `src/regions.rs` | Static lists of bypass servers and Azure streaming regions, DNS resolution and parallel TCP latency probing. |
-| `src/bx_updater.rs` | Better xCloud release discovery, download, atomic cache writes and WebView wrapper. |
+| `src/bx_updater.rs` | Better xCloud release discovery, download, atomic cache writes, cache validation, update cadence (`auto_update_due`) and WebView wrapper. |
 | `src/tray.rs` | System tray icon (generated at runtime) and context menu actions. |
-| `src/win_opt.rs` | Process priority, `SetThreadExecutionState`, process-tree memory measurement and working-set trimming. |
-| `assets/js/bx_bridge.js` | Classic-mode document-start bridge: opt-out redirect, Better xCloud flags and settings sync. |
+| `src/win_opt.rs` | Process priority, WebView2 helper priority, `SetThreadExecutionState`, process-tree memory measurement and working-set trimming. |
+| `assets/js/bx_bridge.js` | Classic-mode document-start bridge: Better xCloud flags and settings sync (the redirect guard lives natively in Rust). |
 | `assets/js/the_box_core.js` | Dual-mode network/WebRTC engine: fetch/XHR hooks, region bypass, play/configuration/ICE patches, Remote Play API, gamepad bridge. |
 | `assets/js/overlay_ui.js` | Closed-shadow-DOM control panel, streaming pill, statistics HUD and toasts. |
 
 ## Startup sequence
 
-1. `main()` loads `config.json` (falling back to defaults on error) and applies the process priority.
-2. `tao` creates the window and `wry` creates the WebView2 instance with the Chromium arguments from `webview_net::build_chromium_args`.
+1. `main()` attempts the legacy data-directory migration (retried on later launches if it fails), loads `config.json` (falling back to defaults on error) and applies the process priority.
+2. `tao` creates the window and `wry` creates the WebView2 instance showing the bundled splash screen with the Chromium arguments from `webview_net::build_chromium_args`.
 3. `webview_net::attach_webview2_hooks` registers the `WebResourceRequested` and `PermissionRequested` handlers, creates the 256-byte shared gamepad buffer and clears any stale `territory` cookie.
 4. The XInput thread starts with a raw view of the shared buffer.
-5. The document-start bundle is registered with `AddScriptToExecuteOnDocumentCreated`. Only after registration succeeds does the host navigate to the configured portal URL.
-6. On every new document the portal calls `sendIpc({ cmd: "ready" })`; the host re-publishes the shared buffer, resynchronises gamepads and sends the current state.
+5. The document-start bundle is registered with `AddScriptToExecuteOnDocumentCreated`. Its completion callback always resolves, including when registration fails or a newer bundle supersedes it, and only then does the host navigate to the configured portal URL. A startup/splash watchdog guards against a stalled initial load or registration.
+6. On every new document the portal calls `sendIpc({ cmd: "ready" })`; the host re-publishes the shared buffer, waits for the `gamepad_shm_ready` handshake, resynchronises gamepads and sends the current state.
 
 The document-start bundle order is significant:
 
@@ -63,7 +63,7 @@ config bootstrap → bx_bridge.js → the_box_core.js → (Better xCloud) → ov
 | Mode | URL | Behaviour |
 | --- | --- | --- |
 | `play_xbox` | `https://play.xbox.com/<locale>` | The Box injects only `bx_bridge`, `the_box_core` and `overlay_ui`. |
-| `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The cached Better xCloud userscript is appended to the bundle. `bx_bridge` redirects away from `play.xbox.com` with a loop guard and mirrors the Rust configuration into `localStorage.BetterXcloud`. |
+| `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The cached Better xCloud userscript is appended to the bundle. The native Rust guard redirects away from `play.xbox.com`, and `bx_bridge` mirrors the Rust configuration into `localStorage.BetterXcloud`. |
 
 When Better xCloud is active, `the_box_core` keeps its passive observers (peer-connection state, region discovery, token capture) but returns pristine WebRTC objects and delegates network calls to the native implementations managed by Better xCloud.
 
@@ -87,7 +87,7 @@ The `territory` cookie is cleared before the first navigation and whenever the c
 
 ### Native classic-portal guard
 
-Microsoft intermittently bounces `www.xbox.com/play` back to `play.xbox.com` (`307`, then a service-worker shell served at `/`). In classic mode a `NavigationStarting` handler therefore cancels main-frame navigations to `play.xbox.com` (except `/migration/clear`, Remote Play and launch routes) before the new portal loads, and asks the host event loop to navigate to the `/migration/clear` URL instead. The redirect is deferred through a navigation sink because calling `Navigate` from inside the event leaves a cancelled, errored page. The host waits `CLASSIC_MIGRATION_DELAY_MS` (500 ms) before following `/migration/clear`: navigating in the same instant the bounce is cancelled leaves that request stalled for ~60 s in WebView2. A sliding-window limiter (12 redirects per 90 s, shared shape with the `bx_bridge.js` guard) stops a true redirect loop; when it trips, the navigation is allowed and the new portal loads. The child-frame filter compares the event sender with the core WebView2 identity, since this WebView2 SDK does not expose `IsMainFrame` on `NavigationStartingEventArgs`.
+Microsoft intermittently bounces `www.xbox.com/play` back to `play.xbox.com` (`307`, then a service-worker shell served at `/`). In classic mode a native `NavigationStarting` handler therefore cancels main-frame navigations to `play.xbox.com` (except `/migration/clear`, Remote Play and launch routes) before the new portal loads, and asks the host event loop to navigate to the `/migration/clear` URL instead. The redirect is deferred through a navigation sink because calling `Navigate` from inside the event leaves a cancelled, errored page. The host waits `CLASSIC_MIGRATION_DELAY_MS` (500 ms) before following `/migration/clear`: navigating in the same instant the bounce is cancelled leaves that request stalled for ~60 s in WebView2. The native Rust limiter is the single shared redirect budget (sliding window of 12 redirects per 90 s); there is no duplicated JavaScript opt-out guard. When the budget is exhausted, the navigation is allowed and the new portal loads. The child-frame filter compares the event sender with the core WebView2 identity, since this WebView2 SDK does not expose `IsMainFrame` on `NavigationStartingEventArgs`.
 
 ## JavaScript layers
 
@@ -110,7 +110,6 @@ Runs in a closed shadow root so portal CSS cannot affect it. It registers the ho
 
 Only runs in classic mode on `www.xbox.com` and `play.xbox.com`. It:
 
-- redirects `play.xbox.com` to the classic portal with a sliding-window session-storage loop guard (12 attempts per 90 s; except for Remote Play/launch routes). This is a backup for the native `NavigationStarting` guard described above;
 - pre-seeds `window.BX_FLAGS`;
 - mirrors the Rust configuration into `localStorage.BetterXcloud` using the uppercase region keys expected by Better xCloud;
 - intentionally does **not** install `window.AppInterface`, so Better xCloud runs in native Windows desktop mode.
@@ -132,9 +131,11 @@ The host creates a 256-byte WebView2 shared buffer and posts it to the document 
 | `+8` | right stick Y (`f32` bits) |
 | `+9` | `change_counter` |
 
-Writers use a seqlock: the sequence becomes odd, the fields are stored with relaxed ordering, then the sequence is published even. Readers retry if the sequence is odd or changed between the two reads. No IPC, `ExecuteScript` or JSON serialisation is involved while a controller is being used.
+Writers use a seqlock: the sequence becomes odd with release ordering, a release fence prevents the relaxed payload stores from being reordered ahead of it, then the sequence is published even. Readers retry if the sequence is odd or changed between the two reads. No IPC, `ExecuteScript` or JSON serialisation is involved while a controller is being used.
 
-The polling interval is adaptive: 8 ms during active input, 16 ms when idle and 250 ms when no controller is connected. Snapshots are compared through a quantised key, so a resting pad emits nothing.
+The page acknowledges shared-buffer attachment with a `gamepad_shm_ready` handshake. If posting or delivering the shared buffer fails, the bridge falls back to IPC: whole snapshots (and connection transitions) are sent through `window.chrome.webview` string messages (`xrs_gp:...` / `xrs_gp_conn:...`) and decoded by the JavaScript bridge. Games and the polling thread behave the same in both modes.
+
+The polling interval is adaptive: 8 ms during active input, 16 ms when idle and 250 ms when no controller is connected. Snapshots are compared through a quantised key, so a resting pad emits nothing. Rumble requests honour their start delay and are deduplicated so repeated effect calls do not restart motors unnecessarily.
 
 ## IPC
 
@@ -142,10 +143,18 @@ The web layer talks to Rust through `window.ipc.postMessage(JSON)`. Requests are
 
 | Direction | Examples |
 | --- | --- |
-| Web → host | `ready`, `get_state`, `update_config`, `ping_regions`, `stream_state_changed`, `gamepad_rumble`, `trim_memory`, `save_screenshot`, `discovered_regions` |
-| Host → web | `state_sync`, `ping_results`, `memory_stats`, `bx_status`, `toast`, `toggle_panel` (gamepad connect/disconnect uses a lightweight WebView2 string message) |
+| Web → host | `ready`, `get_state`, `update_config`, `ping_regions`, `stream_state_changed`, `gamepad_rumble`, `gamepad_shm_ready`, `trim_memory`, `save_screenshot`, `discovered_regions` |
+| Host → web | `state_sync`, `ping_results`, `memory_stats`, `bx_status`, `toast`, `toggle_panel` (gamepad connect/disconnect and the IPC snapshot fallback use lightweight WebView2 string messages) |
 
 The document-start bootstrap is a small inline script that assigns `window.__THE_BOX_CONFIG__`; it is regenerated on every configuration change.
+
+## Streaming and suspension
+
+The injected WebRTC wrapper tracks stream launch and peer-connection state rather than trusting a single transition. Stream launch is guarded by a watchdog, and transient WebRTC `disconnected` states get a grace period before the stream is reported as ended, so brief network blips do not clear the streaming state, window title, prevent-sleep or process priorities.
+
+While a stream is active, WebView2 helper processes inherit the configured priority when `process_priority` is not `normal`, capped at `AboveNormal`; idle helpers are left untouched. Better xCloud cache updates are deferred during streaming and applied afterwards.
+
+WebView2 is suspended only when the app is hidden or minimised and no stream is active. The host records the real outcome of `TrySuspend` and resumes the webview when the window is restored or `TogglePanel` is requested, including restoring a hidden window. Configuration updates are saved with confirmation and roll back on failure, and the host sends a diff to the HUD when settings change.
 
 ## Testing
 

@@ -92,6 +92,11 @@ enum UserEvent {
         url: String,
         generation: u64,
     },
+    SuspendResult {
+        generation: u64,
+        ok: bool,
+    },
+    StartupWatchdog,
     ReloadPage,
 }
 
@@ -105,6 +110,13 @@ struct AppState {
     is_streaming: bool,
     is_window_visible: bool,
     is_webview_suspended: bool,
+    has_loaded_portal: bool,
+    bx_reload_pending: bool,
+    startup_watchdog_fired: bool,
+    measure_in_flight: bool,
+    suspend_requested: bool,
+    suspend_generation: u64,
+    startup_notice: Option<String>,
     ping_in_flight: bool,
     trim_in_flight: bool,
 }
@@ -162,7 +174,11 @@ fn send_toast(webview: &WebView, level: &str, message: impl Into<String>) {
     );
 }
 
-fn spawn_memory_measure(proxy: EventLoopProxy<UserEvent>) {
+fn spawn_memory_measure(state: &mut AppState, proxy: EventLoopProxy<UserEvent>) {
+    if state.measure_in_flight {
+        return;
+    }
+    state.measure_in_flight = true;
     std::thread::spawn(move || {
         let snapshot = win_opt::measure_memory_tree();
         let _ = proxy.send_event(UserEvent::MemoryMeasured(snapshot));
@@ -183,6 +199,30 @@ fn spawn_memory_trim(state: &mut AppState, proxy: EventLoopProxy<UserEvent>, not
             notify,
         });
     });
+}
+
+fn request_webview_suspend(
+    state: &mut AppState,
+    net_controller: &WebViewNetController,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if state.is_streaming || state.is_webview_suspended || state.suspend_requested {
+        return;
+    }
+    state.suspend_requested = true;
+    state.suspend_generation = state.suspend_generation.wrapping_add(1);
+    let generation = state.suspend_generation;
+    let proxy = proxy.clone();
+    net_controller.try_suspend_then(move |ok| {
+        let _ = proxy.send_event(UserEvent::SuspendResult { generation, ok });
+    });
+}
+
+fn resume_webview(state: &mut AppState, net_controller: &WebViewNetController) {
+    state.suspend_generation = state.suspend_generation.wrapping_add(1);
+    state.suspend_requested = false;
+    state.is_webview_suspended = false;
+    net_controller.resume();
 }
 
 fn spawn_bx_update(state: &mut AppState, webview: &WebView, proxy: EventLoopProxy<UserEvent>) {
@@ -273,7 +313,7 @@ fn is_allowed_navigation_url(url: &str) -> bool {
 fn sanitize_screenshot_path(name: Option<&str>) -> PathBuf {
     let fallback_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
 
     let cleaned: String = name
@@ -306,17 +346,32 @@ fn apply_config_update(
     state: &mut AppState,
     new_config: AppConfig,
     action: PostConfigAction,
+    announce_saved: bool,
     webview: &WebView,
     net_controller: &mut WebViewNetController,
     proxy: &EventLoopProxy<UserEvent>,
 ) {
-    let old_mode = state.config.portal_mode;
-    let old_locale = state.config.sanitized_locale();
-    let old_low_latency = state.config.low_latency_flags;
+    let old_config = state.config.clone();
+    let old_mode = old_config.portal_mode;
+    let old_locale = old_config.sanitized_locale();
+    let old_low_latency = old_config.low_latency_flags;
 
-    state.config = new_config;
-    if let Err(err) = state.config.save() {
+    if let Err(err) = new_config.save() {
         send_toast(webview, "error", format!("Error al guardar config: {err}"));
+        return;
+    }
+    state.config = new_config;
+    if announce_saved {
+        send_toast(webview, "info", "Configuración guardada");
+    }
+
+    // Toggling only the stats HUD needs no reload, cookie reset or bundle
+    // rebuild; just push the new state to the page.
+    let mut old_without_hud = old_config.clone();
+    old_without_hud.show_stats_hud = state.config.show_stats_hud;
+    if old_without_hud == state.config {
+        send_host_event(webview, &state.sync_event());
+        return;
     }
 
     if state.config.bypass_country == crate::config::BypassCountry::Custom
@@ -346,10 +401,24 @@ fn apply_config_update(
 
     // A bypass/locale change must not keep the territory resolved from the
     // previous cookie; clear it before the reload/navigation happens.
-    net_controller.clear_territory_cookie();
+    let territory_changed = state.config.bypass_country != old_config.bypass_country
+        || state.config.custom_bypass_ip != old_config.custom_bypass_ip
+        || state.config.site_locale != old_config.site_locale
+        || state.config.portal_mode != old_config.portal_mode;
+    if territory_changed {
+        net_controller.clear_territory_cookie();
+    }
 
     let target_changed =
         state.config.portal_mode != old_mode || state.config.sanitized_locale() != old_locale;
+    if target_changed {
+        state.has_loaded_portal = false;
+    }
+
+    if state.config.portal_mode == PortalMode::ClassicBetterXcloud && state.bx_cached_raw.is_none()
+    {
+        state.bx_cached_raw = bx_updater::load_cached_script(&config::scripts_dir());
+    }
 
     let bundle = build_document_bundle(&state.config, state.bx_cached_raw.as_deref());
     let nav_proxy = proxy.clone();
@@ -372,11 +441,13 @@ fn apply_config_update(
 
     let _ = webview.evaluate_script(&ipc::config_bootstrap_script(&state.config));
 
-    if state.config.portal_mode == PortalMode::ClassicBetterXcloud
-        && !state.bx_status.installed
-        && !state.bx_status.updating
-    {
-        spawn_bx_update(state, webview, proxy.clone());
+    if state.config.portal_mode == PortalMode::ClassicBetterXcloud && !state.bx_status.updating {
+        let scripts_dir = config::scripts_dir();
+        let should_update = !state.bx_status.installed
+            || (state.config.auto_update_bx && bx_updater::auto_update_due(&scripts_dir));
+        if should_update {
+            spawn_bx_update(state, webview, proxy.clone());
+        }
     }
 
     send_host_event(webview, &state.sync_event());
@@ -489,7 +560,11 @@ fn main() {
 
     let scripts_dir = config::scripts_dir();
     let bx_status = bx_updater::get_status(&scripts_dir);
-    let bx_cached_raw = bx_updater::load_cached_script(&scripts_dir);
+    let bx_cached_raw = if initial_config.portal_mode == PortalMode::ClassicBetterXcloud {
+        bx_updater::load_cached_script(&scripts_dir)
+    } else {
+        None
+    };
 
     let initial_bundle = build_document_bundle(&initial_config, bx_cached_raw.as_deref());
     let initial_url = initial_config.target_url();
@@ -511,19 +586,42 @@ fn main() {
         is_streaming: false,
         is_window_visible: true,
         is_webview_suspended: false,
+        has_loaded_portal: false,
+        bx_reload_pending: false,
+        startup_watchdog_fired: false,
+        measure_in_flight: false,
+        suspend_requested: false,
+        suspend_generation: 0,
+        startup_notice: None,
         ping_in_flight: false,
         trim_in_flight: false,
     };
 
-    if state.config.portal_mode == PortalMode::ClassicBetterXcloud && !state.bx_status.installed {
-        spawn_bx_update(&mut state, &webview, proxy.clone());
+    if state.config.portal_mode == PortalMode::ClassicBetterXcloud && !state.bx_status.updating {
+        let should_update = !state.bx_status.installed
+            || (state.config.auto_update_bx && bx_updater::auto_update_due(&scripts_dir));
+        if should_update {
+            spawn_bx_update(&mut state, &webview, proxy.clone());
+        }
     }
 
-    let app_tray = AppTray::new().ok();
+    let app_tray = match AppTray::new() {
+        Ok(tray) => Some(tray),
+        Err(err) => {
+            state.startup_notice = Some(format!("No se pudo crear la bandeja: {err}"));
+            None
+        }
+    };
     let tray_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let _ = tray_proxy.send_event(UserEvent::TrayMenu(event.id));
     })));
+
+    let watchdog_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let _ = watchdog_proxy.send_event(UserEvent::StartupWatchdog);
+    });
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -546,14 +644,9 @@ fn main() {
             } => {
                 let minimized = window.is_minimized();
                 if minimized {
-                    if !state.is_streaming && !state.is_webview_suspended {
-                        state.is_webview_suspended = true;
-                        net_controller.try_suspend();
-                        spawn_memory_trim(&mut state, proxy.clone(), false);
-                    }
-                } else if state.is_webview_suspended {
-                    state.is_webview_suspended = false;
-                    net_controller.resume();
+                    request_webview_suspend(&mut state, &net_controller, &proxy);
+                } else if state.is_webview_suspended || state.suspend_requested {
+                    resume_webview(&mut state, &net_controller);
                 }
             }
             // Focus loss is only a memory hint; do not suspend on it.
@@ -582,7 +675,34 @@ fn main() {
                         let _ = webview.load_url(&url);
                     }
                 }
+                UserEvent::SuspendResult { generation, ok } => {
+                    if generation != state.suspend_generation {
+                        // A stale success may have completed after a resume;
+                        // undo it if the window should currently be visible.
+                        if ok
+                            && !state.suspend_requested
+                            && !state.is_webview_suspended
+                            && state.is_window_visible
+                            && !window.is_minimized()
+                        {
+                            net_controller.resume();
+                        }
+                        return;
+                    }
+                    state.suspend_requested = false;
+                    state.is_webview_suspended = ok;
+                    if ok {
+                        spawn_memory_trim(&mut state, proxy.clone(), false);
+                    }
+                }
+                UserEvent::StartupWatchdog => {
+                    if !state.has_loaded_portal && !state.startup_watchdog_fired {
+                        state.startup_watchdog_fired = true;
+                        let _ = webview.load_url(&state.config.target_url());
+                    }
+                }
                 UserEvent::ReloadPage => {
+                    classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                     let _ = webview.evaluate_script("location.reload();");
                 }
                 UserEvent::Ipc(raw) => {
@@ -591,6 +711,7 @@ fn main() {
                     };
                     match req {
                         IpcRequest::Ready => {
+                            state.has_loaded_portal = true;
                             if state.is_streaming {
                                 state.is_streaming = false;
                                 win_opt::set_prevent_sleep(false);
@@ -600,14 +721,21 @@ fn main() {
                                 gamepad_bridge.stop_all_rumble();
                                 net_controller.set_low_memory_mode(false);
                             }
-                            net_controller.post_gamepad_shared_buffer();
+                            if state.is_webview_suspended || state.suspend_requested {
+                                resume_webview(&mut state, &net_controller);
+                            }
+                            let posted = net_controller.post_gamepad_shared_buffer();
+                            gamepad_bridge.set_shm_ready(posted);
                             gamepad_bridge.resync_all();
                             send_host_event(&webview, &state.sync_event());
-                            spawn_memory_measure(proxy.clone());
+                            if let Some(notice) = state.startup_notice.take() {
+                                send_toast(&webview, "warn", notice);
+                            }
+                            spawn_memory_measure(&mut state, proxy.clone());
                         }
                         IpcRequest::GetState => {
                             send_host_event(&webview, &state.sync_event());
-                            spawn_memory_measure(proxy.clone());
+                            spawn_memory_measure(&mut state, proxy.clone());
                         }
                         IpcRequest::UpdateConfig { config, reload } => {
                             apply_config_update(
@@ -618,6 +746,7 @@ fn main() {
                                 } else {
                                     PostConfigAction::None
                                 },
+                                true,
                                 &webview,
                                 &mut net_controller,
                                 &proxy,
@@ -646,13 +775,15 @@ fn main() {
                             spawn_memory_trim(&mut state, proxy.clone(), true);
                         }
                         IpcRequest::GetMemoryStats => {
-                            spawn_memory_measure(proxy.clone());
+                            spawn_memory_measure(&mut state, proxy.clone());
                         }
                         IpcRequest::Reload => {
+                            classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                             let _ = webview.evaluate_script("location.reload();");
                         }
                         IpcRequest::Navigate { url } => {
                             if is_allowed_navigation_url(&url) {
+                                classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                                 let _ = webview.load_url(&url);
                             } else {
                                 send_toast(&webview, "warn", "URL bloqueada por seguridad");
@@ -712,6 +843,11 @@ fn main() {
                             gamepad_bridge.set_streaming(active);
                             if !active {
                                 gamepad_bridge.stop_all_rumble();
+                                if state.bx_reload_pending {
+                                    state.bx_reload_pending = false;
+                                    let reload_proxy = proxy.clone();
+                                    let _ = reload_proxy.send_event(UserEvent::ReloadPage);
+                                }
                             }
                             let next_title = if !active {
                                 DEFAULT_WINDOW_TITLE.to_string()
@@ -731,6 +867,9 @@ fn main() {
                         }
                         IpcRequest::BxNotification { level, message } => {
                             send_toast(&webview, &level, message);
+                        }
+                        IpcRequest::GamepadShmReady { ready } => {
+                            gamepad_bridge.set_shm_ready(ready);
                         }
                         IpcRequest::GamepadRumble {
                             index,
@@ -770,25 +909,21 @@ fn main() {
                             state.is_window_visible = !state.is_window_visible;
                             window.set_visible(state.is_window_visible);
                             if state.is_window_visible {
-                                net_controller.resume();
-                                state.is_webview_suspended = false;
+                                resume_webview(&mut state, &net_controller);
                                 window.set_focus();
-                            } else if !state.is_streaming {
-                                net_controller.try_suspend();
-                                state.is_webview_suspended = true;
-                                spawn_memory_trim(&mut state, proxy.clone(), false);
+                            } else {
+                                request_webview_suspend(&mut state, &net_controller, &proxy);
                             }
                         }
                         TrayAction::TogglePanel => {
-                            if !state.is_window_visible {
+                            if !state.is_window_visible || window.is_minimized() {
                                 state.is_window_visible = true;
+                                window.set_minimized(false);
                                 window.set_visible(true);
-                                net_controller.resume();
-                                state.is_webview_suspended = false;
+                                resume_webview(&mut state, &net_controller);
                                 window.set_focus();
-                            } else if state.is_webview_suspended || window.is_minimized() {
-                                net_controller.resume();
-                                state.is_webview_suspended = false;
+                            } else if state.is_webview_suspended || state.suspend_requested {
+                                resume_webview(&mut state, &net_controller);
                             }
                             send_host_event(&webview, &HostEvent::TogglePanel);
                         }
@@ -799,6 +934,7 @@ fn main() {
                                 &mut state,
                                 next,
                                 PostConfigAction::NavigateTarget,
+                                false,
                                 &webview,
                                 &mut net_controller,
                                 &proxy,
@@ -811,6 +947,7 @@ fn main() {
                                 &mut state,
                                 next,
                                 PostConfigAction::NavigateTarget,
+                                false,
                                 &webview,
                                 &mut net_controller,
                                 &proxy,
@@ -823,6 +960,7 @@ fn main() {
                             spawn_memory_trim(&mut state, proxy.clone(), false);
                         }
                         TrayAction::Reload => {
+                            classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                             let _ = webview.evaluate_script("location.reload();");
                         }
                         TrayAction::Quit => {
@@ -851,12 +989,25 @@ fn main() {
                             .unwrap_or("latest")
                             .to_string();
 
-                        let reload_proxy = proxy.clone();
                         let on_done: Option<Box<dyn FnOnce()>> =
                             if state.config.portal_mode == PortalMode::ClassicBetterXcloud {
-                                Some(Box::new(move || {
-                                    let _ = reload_proxy.send_event(UserEvent::ReloadPage);
-                                }))
+                                if state.is_streaming {
+                                    state.bx_reload_pending = true;
+                                    None
+                                } else {
+                                    let reload_proxy = proxy.clone();
+                                    if !state.has_loaded_portal {
+                                        let next_url = state.config.target_url();
+                                        Some(Box::new(move || {
+                                            let _ = reload_proxy
+                                                .send_event(UserEvent::NavigateTarget(next_url));
+                                        }))
+                                    } else {
+                                        Some(Box::new(move || {
+                                            let _ = reload_proxy.send_event(UserEvent::ReloadPage);
+                                        }))
+                                    }
+                                }
                             } else {
                                 None
                             };
@@ -883,6 +1034,7 @@ fn main() {
                     }
                 },
                 UserEvent::MemoryMeasured(memory) => {
+                    state.measure_in_flight = false;
                     state.last_memory = memory.clone();
                     send_host_event(&webview, &HostEvent::MemoryStats { memory });
                 }

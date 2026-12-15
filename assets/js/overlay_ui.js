@@ -50,6 +50,10 @@
     low_latency_flags: true
   };
 
+  // Effective maximum video bitrate per portal mode (kbps).
+  var BITRATE_MAX_PLAY_XBOX = 25000;
+  var BITRATE_MAX_CLASSIC_BX = 15360;
+
   var AZURE_REGIONS = [
     ['EastUS', '🇺🇸 East US'],
     ['EastUS2', '🇺🇸 East US 2'],
@@ -147,7 +151,8 @@
   var readySent = false;
   var lastCatalogKey = '';
   var panelDirty = false;
-  var lastSyncedCfgJson = '';
+  var consoleSearchGen = 0;
+  var consoleSearchPending = false;
 
   function sendReady() {
     if (readySent) return;
@@ -208,8 +213,13 @@
     switch (ev.type) {
       case 'state_sync': {
         var nextCfg = assign({}, DEFAULTS, ev.config || {});
-        var nextCfgJson = JSON.stringify(nextCfg);
-        var configChanged = !state.synced || nextCfgJson !== lastSyncedCfgJson;
+        // Capture the selected region before rebuilding options so a pending
+        // draft survives catalog updates.
+        var draftRegion = '';
+        if (panelDirty) {
+          var regionEl = getEl('regionSel');
+          draftRegion = regionEl ? regionEl.value : '';
+        }
         if (ev.catalog && typeof ev.catalog === 'object') {
           var catalogKey = JSON.stringify(ev.catalog);
           if (catalogKey !== lastCatalogKey) {
@@ -217,6 +227,13 @@
             state.catalog = ev.catalog;
             regionSelectBuilt = false;
             buildRegionOptions();
+            if (panelDirty && draftRegion) {
+              var rebuiltRegion = getEl('regionSel');
+              if (rebuiltRegion) {
+                ensureOption(rebuiltRegion, draftRegion);
+                rebuiltRegion.value = draftRegion;
+              }
+            }
             renderPingTableBase();
             if (state.lastPingResults) renderPing(state.lastPingResults);
           }
@@ -227,17 +244,16 @@
         if (ev.bx_status) state.bxStatus = assign({}, state.bxStatus, ev.bx_status);
         state.fullscreen = !!ev.is_fullscreen;
         state.synced = true;
-        if (configChanged || !panelDirty) {
-          state.cfg = nextCfg;
-          lastSyncedCfgJson = nextCfgJson;
-          if (configChanged) panelDirty = false;
-          syncRuntimeConfig(state.cfg, state.bypassIp);
-          renderAll();
-        } else {
-          syncRuntimeConfig(state.cfg, state.bypassIp);
+        state.cfg = nextCfg;
+        syncRuntimeConfig(state.cfg, state.bypassIp);
+        if (panelDirty) {
+          // Keep unsaved edits in the controls; only refresh non-editable
+          // visual state from the host.
           renderDiscovered();
           renderMemory();
           renderBx();
+        } else {
+          renderAll();
         }
         break;
       }
@@ -359,6 +375,40 @@
   function setChecked(id, checked) {
     var el = getEl(id);
     if (el) el.checked = !!checked;
+  }
+
+  function bitrateMaxForMode(mode) {
+    return mode === 'classic_better_xcloud' ? BITRATE_MAX_CLASSIC_BX : BITRATE_MAX_PLAY_XBOX;
+  }
+
+  function clampBitrateKbps(value, mode) {
+    var n = parseInt(value, 10);
+    if (!isFinite(n) || n <= 0) return 0;
+    var max = bitrateMaxForMode(mode);
+    return n > max ? max : n;
+  }
+
+  function syncBitrateControl(mode, value, notify) {
+    var max = bitrateMaxForMode(mode);
+    var raw = parseInt(value, 10);
+    if (!isFinite(raw) || raw < 0) raw = 0;
+    var clamped = raw > max ? max : raw;
+    var range = getEl('bitrateRange');
+    if (range) {
+      range.max = String(max);
+      range.value = String(clamped);
+    }
+    setText('bitrateVal', clamped + ' kbps');
+    setText(
+      'bitrateHint',
+      mode === 'classic_better_xcloud'
+        ? 'Máximo efectivo en modo clásico (Better xCloud): 15.360 kbps · 0 = automático'
+        : 'Máximo efectivo en modo play.xbox.com: 25.000 kbps · 0 = automático'
+    );
+    if (notify && raw > max) {
+      toast('warn', 'Bitrate máximo ajustado a ' + max + ' kbps para el modo seleccionado.');
+    }
+    return clamped;
   }
 
   /* ------------------------------------------------------------------ *
@@ -517,8 +567,11 @@
     setValue('localeInput', cfg.site_locale || 'es-ES');
     setValue('resSel', cfg.stream_resolution || 'auto');
     setValue('codecSel', cfg.codec_profile || 'default');
-    setValue('bitrateRange', typeof cfg.max_video_bitrate_kbps === 'number' ? cfg.max_video_bitrate_kbps : 0);
-    setText('bitrateVal', (cfg.max_video_bitrate_kbps || 0) + ' kbps');
+    syncBitrateControl(
+      cfg.portal_mode || 'play_xbox',
+      typeof cfg.max_video_bitrate_kbps === 'number' ? cfg.max_video_bitrate_kbps : 0,
+      false
+    );
     setChecked('ipv6Chk', cfg.prefer_ipv6);
     setChecked('vibChk', cfg.enable_vibration !== false);
     setValue('mkbSel', cfg.native_mkb_mode || 'default');
@@ -563,8 +616,12 @@
     }
 
     if (persist) {
+      // Send only the persisted config with the HUD flag changed; never
+      // collect panel controls here so pending drafts are not overwritten.
+      var nextCfg = clone(state.cfg);
+      nextCfg.show_stats_hud = !!visible;
       state.cfg.show_stats_hud = !!visible;
-      ipc({ cmd: 'update_config', config: state.cfg, reload: false });
+      ipc({ cmd: 'update_config', config: nextCfg, reload: false });
     }
   }
 
@@ -665,11 +722,11 @@
     cfg.custom_bypass_ip = String(val('bypassIp', '') || '').trim();
     cfg.preferred_region = val('regionSel', 'default') || 'default';
 
-    cfg.portal_mode = val('modeSel', 'play_xbox') || 'play_xbox';
+    var mode = val('modeSel', 'play_xbox') || 'play_xbox';
+    cfg.portal_mode = mode;
     cfg.site_locale = String(val('localeInput', 'es-ES') || '').trim() || 'es-ES';
     cfg.stream_resolution = val('resSel', 'auto') || 'auto';
-    var bitrate = parseInt(val('bitrateRange', '0'), 10);
-    cfg.max_video_bitrate_kbps = isFinite(bitrate) ? Math.max(0, Math.min(25000, bitrate)) : 0;
+    cfg.max_video_bitrate_kbps = clampBitrateKbps(val('bitrateRange', '0'), mode);
     cfg.codec_profile = val('codecSel', 'default') || 'default';
     cfg.prefer_ipv6 = isChecked('ipv6Chk', false);
     cfg.enable_vibration = isChecked('vibChk', true);
@@ -691,8 +748,8 @@
     var cfg = collectConfig();
     state.cfg = cfg;
     panelDirty = false;
+    syncBitrateControl(cfg.portal_mode, cfg.max_video_bitrate_kbps, false);
     ipc({ cmd: 'update_config', config: cfg, reload: true });
-    toast('info', 'Configuración guardada. Aplicando cambios…');
   }
 
   function useRegion(name) {
@@ -705,10 +762,13 @@
       ensureOption(select, resolved);
       select.value = resolved;
     }
-    state.cfg.preferred_region = resolved;
+    // Apply the full draft so pending edits in other fields are not lost.
+    var cfg = collectConfig();
+    cfg.preferred_region = resolved;
+    state.cfg = cfg;
     panelDirty = false;
-    ipc({ cmd: 'update_config', config: state.cfg, reload: true });
-    toast('info', 'Región preferida: ' + resolved + '. Aplicando cambios…');
+    syncBitrateControl(cfg.portal_mode, cfg.max_video_bitrate_kbps, false);
+    ipc({ cmd: 'update_config', config: cfg, reload: true });
   }
 
   /* ------------------------------------------------------------------ *
@@ -727,9 +787,26 @@
     return { text: String(status), cls: '' };
   }
 
+  function setScanBusy(busy) {
+    var scanBtn = getEl('scanBtn');
+    if (scanBtn) scanBtn.disabled = !!busy;
+  }
+
   function searchConsoles() {
     var list = getEl('consolesList');
     if (!list) return;
+    if (consoleSearchPending) return;
+
+    var gen = ++consoleSearchGen;
+    consoleSearchPending = true;
+    setScanBusy(true);
+
+    var finish = function () {
+      if (gen !== consoleSearchGen) return;
+      consoleSearchPending = false;
+      setScanBusy(false);
+    };
+
     list.textContent = '';
     list.appendChild(make('div', 'muted', 'Buscando consolas…'));
 
@@ -737,6 +814,7 @@
     if (!api || typeof api.listConsoles !== 'function') {
       list.textContent = '';
       list.appendChild(make('div', 'error', 'El motor Remote Play no está disponible en esta página.'));
+      finish();
       return;
     }
 
@@ -746,62 +824,67 @@
     } catch (e) {
       list.textContent = '';
       list.appendChild(make('div', 'error', 'Error: ' + String((e && e.message) || e)));
+      finish();
       return;
     }
 
-    Promise.resolve(pending).then(
-      function (res) {
-        list.textContent = '';
-        if (!res || !res.ok) {
-          list.appendChild(make('div', 'error', (res && res.error) || 'No se pudieron obtener las consolas.'));
-          return;
-        }
-        var consoles = Array.isArray(res.consoles) ? res.consoles : [];
-        if (!consoles.length) {
-          list.appendChild(make('div', 'muted', 'No se encontraron consolas vinculadas.'));
-          return;
-        }
-        for (var i = 0; i < consoles.length; i++) {
-          (function (consoleInfo) {
-            var status = consoleStatus(consoleInfo.status);
-            var row = make('div', 'list-row');
-            var main = make('div', 'list-main');
-            main.appendChild(make('div', 'list-title', consoleInfo.name || 'Xbox'));
-            var sub = make('div', 'list-sub');
-            sub.textContent =
-              (consoleInfo.console_type ? consoleInfo.console_type : 'Consola') +
-              (consoleInfo.region ? ' · ' + consoleInfo.region : '');
-            main.appendChild(sub);
+    Promise.resolve(pending)
+      .then(
+        function (res) {
+          if (gen !== consoleSearchGen) return;
+          list.textContent = '';
+          if (!res || !res.ok) {
+            list.appendChild(make('div', 'error', (res && res.error) || 'No se pudieron obtener las consolas.'));
+            return;
+          }
+          var consoles = Array.isArray(res.consoles) ? res.consoles : [];
+          if (!consoles.length) {
+            list.appendChild(make('div', 'muted', 'No se encontraron consolas vinculadas.'));
+            return;
+          }
+          for (var i = 0; i < consoles.length; i++) {
+            (function (consoleInfo) {
+              var status = consoleStatus(consoleInfo.status);
+              var row = make('div', 'list-row');
+              var main = make('div', 'list-main');
+              main.appendChild(make('div', 'list-title', consoleInfo.name || 'Xbox'));
+              var sub = make('div', 'list-sub');
+              sub.textContent =
+                (consoleInfo.console_type ? consoleInfo.console_type : 'Consola') +
+                (consoleInfo.region ? ' · ' + consoleInfo.region : '');
+              main.appendChild(sub);
 
-            var side = make('div', 'list-side');
-            var pill = make('span', 'status-pill' + (status.cls ? ' ' + status.cls : ''), status.text);
-            var btn = make('button', 'mini', 'Conectar');
-            btn.addEventListener('click', function () {
-              if (api && typeof api.launchConsole === 'function') {
-                api.launchConsole(consoleInfo.server_id);
-              }
-            });
-            side.appendChild(pill);
-            side.appendChild(btn);
+              var side = make('div', 'list-side');
+              var pill = make('span', 'status-pill' + (status.cls ? ' ' + status.cls : ''), status.text);
+              var btn = make('button', 'mini', 'Conectar');
+              btn.addEventListener('click', function () {
+                if (api && typeof api.launchConsole === 'function') {
+                  api.launchConsole(consoleInfo.server_id);
+                }
+              });
+              side.appendChild(pill);
+              side.appendChild(btn);
 
-            row.appendChild(main);
-            row.appendChild(side);
-            list.appendChild(row);
-          })(consoles[i] || {});
+              row.appendChild(main);
+              row.appendChild(side);
+              list.appendChild(row);
+            })(consoles[i] || {});
+          }
+        },
+        function (err) {
+          if (gen !== consoleSearchGen) return;
+          list.textContent = '';
+          list.appendChild(make('div', 'error', 'Error: ' + String((err && err.message) || err)));
         }
-      },
-      function (err) {
-        list.textContent = '';
-        list.appendChild(make('div', 'error', 'Error: ' + String((err && err.message) || err)));
-      }
-    );
+      )
+      .then(finish, finish);
   }
 
   /* ------------------------------------------------------------------ *
    * Hotkeys                                                             *
    * ------------------------------------------------------------------ */
   function onKeydown(event) {
-    if (!event) return;
+    if (!event || event.repeat) return;
     var key = event.key;
     var lower = typeof key === 'string' ? key.toLowerCase() : '';
 
@@ -899,6 +982,7 @@
       '.btn:hover{background:#252e3c}',
       '.btn.primary{background:#107c10;border-color:#107c10;color:#fff}',
       '.btn.primary:hover{background:#0e6b0e}',
+      '.btn:disabled{opacity:.55;cursor:default}',
       '.btn.wide{width:100%}',
       '.field-row{display:flex;gap:8px;margin-bottom:10px}',
       '.field-row .btn{flex:1}',
@@ -1027,6 +1111,7 @@
       '      </div>',
       '      <div class="field"><label>Bitrate máximo <span id="bitrateVal">0 kbps</span></label>',
       '        <input id="bitrateRange" type="range" min="0" max="25000" step="500" value="0">',
+      '        <div class="muted small" id="bitrateHint">Máximo efectivo en modo play.xbox.com: 25.000 kbps · 0 = automático</div>',
       '      </div>',
       '      <div class="checks">',
       '        <label class="check"><input type="checkbox" id="ipv6Chk"> Preferir IPv6</label>',
@@ -1146,7 +1231,19 @@
     var bitrate = getEl('bitrateRange');
     if (bitrate) {
       bitrate.addEventListener('input', function () {
-        setText('bitrateVal', (parseInt(bitrate.value, 10) || 0) + ' kbps');
+        var mode = val('modeSel', 'play_xbox') || 'play_xbox';
+        var value = clampBitrateKbps(bitrate.value, mode);
+        if (String(value) !== String(bitrate.value)) bitrate.value = String(value);
+        setText('bitrateVal', value + ' kbps');
+      });
+    }
+
+    var modeSel = getEl('modeSel');
+    if (modeSel) {
+      modeSel.addEventListener('change', function () {
+        var range = getEl('bitrateRange');
+        var current = range ? parseInt(range.value, 10) || 0 : 0;
+        syncBitrateControl(modeSel.value || 'play_xbox', current, true);
       });
     }
 

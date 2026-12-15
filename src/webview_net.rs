@@ -278,14 +278,26 @@ impl WebViewNetController {
         }
     }
 
-    /// Asks WebView2 to suspend page rendering and script execution.
-    pub fn try_suspend(&self) {
+    /// Requests WebView2 suspension and reports the actual result via `on_done`.
+    pub fn try_suspend_then<F: FnOnce(bool) + 'static>(&self, on_done: F) {
         let Ok(webview3) = self.webview.cast::<ICoreWebView2_3>() else {
+            on_done(false);
             return;
         };
-        let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-        unsafe {
-            let _ = webview3.TrySuspend(&handler);
+        let callback_slot = Rc::new(RefCell::new(Some(on_done)));
+        let callback_for_handler = Rc::clone(&callback_slot);
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |result, success| {
+            if let Some(cb) = callback_for_handler.borrow_mut().take() {
+                // Suspension succeeded only when the HRESULT is ok and the
+                // handler's success flag is true.
+                cb(result.is_ok() && success);
+            }
+            Ok(())
+        }));
+        if unsafe { webview3.TrySuspend(&handler) }.is_err() {
+            if let Some(cb) = callback_slot.borrow_mut().take() {
+                cb(false);
+            }
         }
     }
 
@@ -358,16 +370,22 @@ fn add_script(
 
     let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
         move |result, script_id| {
-            let (is_current, stale_id) = if result.is_ok() {
-                let mut guard = slot_for_handler.borrow_mut();
-                if guard.generation == expected_generation {
-                    guard.active_ids.push(script_id);
-                    (true, None)
-                } else {
-                    (false, Some(script_id))
+            let (is_current, stale_id) = match result {
+                Ok(()) => {
+                    let mut guard = slot_for_handler.borrow_mut();
+                    if guard.generation == expected_generation {
+                        guard.active_ids.push(script_id);
+                        (true, None)
+                    } else {
+                        (false, Some(script_id))
+                    }
                 }
-            } else {
-                (false, None)
+                // Registration failed asynchronously, but the pending completion
+                // callback must still run when this is the current generation.
+                Err(_) => (
+                    slot_for_handler.borrow().generation == expected_generation,
+                    None,
+                ),
             };
 
             if let Some(id_to_remove) = stale_id {

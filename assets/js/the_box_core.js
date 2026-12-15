@@ -71,6 +71,61 @@
     }
   }
 
+  var STREAM_WATCHDOG_MS = 45000;
+  var streamWatchdogTimer = null;
+  var streamActiveReported = false;
+  var streamConnectionProbe = null;
+
+  function hasConnectedStreamPeer() {
+    try {
+      return typeof streamConnectionProbe === 'function' && !!streamConnectionProbe();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clearStreamWatchdog() {
+    if (streamWatchdogTimer !== null) {
+      clearTimeout(streamWatchdogTimer);
+      streamWatchdogTimer = null;
+    }
+  }
+
+  /* If an active stream was announced but no WebRTC peer connects in time,
+   * revert the streaming state so the pill/UI does not stay stuck. */
+  function armStreamWatchdog() {
+    if (hasConnectedStreamPeer()) {
+      clearStreamWatchdog();
+      return;
+    }
+    if (streamWatchdogTimer !== null) return;
+    streamWatchdogTimer = setTimeout(function () {
+      streamWatchdogTimer = null;
+      if (hasConnectedStreamPeer()) return;
+      if (!streamActiveReported) return;
+      streamActiveReported = false;
+      sendIpc({ cmd: 'stream_state_changed', active: false });
+      emitStreamState(false);
+    }, STREAM_WATCHDOG_MS);
+  }
+
+  function announceStreamActive(mode) {
+    if (!streamActiveReported) {
+      streamActiveReported = true;
+      sendIpc({ cmd: 'stream_state_changed', active: true, mode: mode });
+      emitStreamState(true, mode);
+    }
+    armStreamWatchdog();
+  }
+
+  function announceStreamInactive() {
+    clearStreamWatchdog();
+    if (!streamActiveReported) return;
+    streamActiveReported = false;
+    sendIpc({ cmd: 'stream_state_changed', active: false });
+    emitStreamState(false);
+  }
+
   /* Better xCloud full ownership check (evaluated on every request). */
   function bxActive() {
     return getCfg().portal_mode === 'classic_better_xcloud' && window.__THE_BOX_BX_ACTIVE__ === true;
@@ -593,6 +648,7 @@
 
     var resolution = isCloud ? cfg.stream_resolution : cfg.remote_play_resolution;
     var osName = osNameForResolution(resolution);
+    var mode = isCloud ? 'xcloud' : 'remote_play';
 
     var prepared;
     try {
@@ -626,10 +682,6 @@
           body = text;
         }
 
-        var mode = isCloud ? 'xcloud' : 'remote_play';
-        sendIpc({ cmd: 'stream_state_changed', active: true, mode: mode });
-        emitStreamState(true, mode);
-
         return { headers: headers, body: body };
       });
     } catch (e) {
@@ -638,7 +690,10 @@
 
     return prepared.then(
       function (params) {
-        return fetchWithOptions(req, params.headers, params.body);
+        return fetchWithOptions(req, params.headers, params.body).then(function (resp) {
+          if (resp && resp.ok) announceStreamActive(mode);
+          return resp;
+        });
       },
       function () {
         /* Preparation failed before anything went out: the native retry is safe. */
@@ -1250,7 +1305,6 @@
         Object.defineProperty(xhr, 'statusText', { value: 'No Content', configurable: true });
         Object.defineProperty(xhr, 'responseText', { value: '', configurable: true });
         Object.defineProperty(xhr, 'response', { value: '', configurable: true });
-        if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
         xhr.dispatchEvent(new Event('readystatechange'));
         xhr.dispatchEvent(new Event('load'));
         xhr.dispatchEvent(new Event('loadend'));
@@ -1337,8 +1391,26 @@
             /* non JSON body */
           }
           var mode = isCloud ? 'xcloud' : 'remote_play';
-          sendIpc({ cmd: 'stream_state_changed', active: true, mode: mode });
-          emitStreamState(true, mode);
+          var xhr = this;
+          var onPlayLoad = function () {
+            try {
+              if (xhr.status >= 200 && xhr.status < 300) announceStreamActive(mode);
+            } catch (e) {
+              /* ignore status read error */
+            }
+          };
+          var cleanupPlayLoad = function () {
+            xhr.removeEventListener('load', onPlayLoad);
+            xhr.removeEventListener('error', cleanupPlayLoad);
+            xhr.removeEventListener('abort', cleanupPlayLoad);
+            xhr.removeEventListener('timeout', cleanupPlayLoad);
+            xhr.removeEventListener('loadend', cleanupPlayLoad);
+          };
+          xhr.addEventListener('load', onPlayLoad);
+          xhr.addEventListener('error', cleanupPlayLoad);
+          xhr.addEventListener('abort', cleanupPlayLoad);
+          xhr.addEventListener('timeout', cleanupPlayLoad);
+          xhr.addEventListener('loadend', cleanupPlayLoad);
         }
       } catch (e) {
         /* fall back to native send */
@@ -1467,6 +1539,33 @@
     }
     var connectedSet = new Set();
     var streamReportedActive = false;
+    var disconnectTimers = new Map();
+
+    streamConnectionProbe = function () {
+      return connectedSet.size > 0;
+    };
+
+    function clearDisconnectTimer(pc) {
+      var timer = disconnectTimers.get(pc);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        disconnectTimers.delete(pc);
+      }
+    }
+
+    function removePeerConnection(pc) {
+      liveSet.delete(pc);
+      connectedSet.delete(pc);
+      try {
+        statsSamples.delete(pc);
+      } catch (e) {
+        /* ignore */
+      }
+      if (connectedSet.size === 0 && (streamReportedActive || liveSet.size === 0)) {
+        streamReportedActive = false;
+        announceStreamInactive();
+      }
+    }
 
     function TheBoxPeerConnection() {
       var pc = new Native(...arguments);
@@ -1475,6 +1574,8 @@
       function onConnectionStateChange() {
         var state = pc.connectionState;
         if (state === 'connected') {
+          clearDisconnectTimer(pc);
+          clearStreamWatchdog();
           liveSet.add(pc);
           connectedSet.add(pc);
           if (!streamReportedActive) {
@@ -1484,24 +1585,30 @@
               pLower.indexOf('/consoles/launch/') >= 0 || pLower.indexOf('/remoteplay/') >= 0
                 ? 'remote_play'
                 : 'xcloud';
-            sendIpc({ cmd: 'stream_state_changed', active: true, mode: streamMode });
-            emitStreamState(true, streamMode);
+            announceStreamActive(streamMode);
           }
           return;
         }
-        if (state === 'closed' || state === 'failed' || state === 'disconnected') {
-          liveSet.delete(pc);
-          connectedSet.delete(pc);
-          try {
-            statsSamples.delete(pc);
-          } catch (e) {
-            /* ignore */
-          }
-          if (connectedSet.size === 0 && (streamReportedActive || liveSet.size === 0)) {
-            streamReportedActive = false;
-            sendIpc({ cmd: 'stream_state_changed', active: false });
-            emitStreamState(false);
-          }
+        if (state === 'disconnected') {
+          /* Media transport blips are common: give ICE a short grace window
+           * before tearing down the stream state. */
+          if (disconnectTimers.has(pc)) return;
+          var graceTimer = setTimeout(function () {
+            disconnectTimers.delete(pc);
+            try {
+              if (pc.connectionState !== 'disconnected') return;
+            } catch (e) {
+              /* ignore state read error */
+            }
+            removePeerConnection(pc);
+          }, 3000);
+          disconnectTimers.set(pc, graceTimer);
+          return;
+        }
+        if (state === 'closed' || state === 'failed') {
+          clearDisconnectTimer(pc);
+          clearStreamWatchdog();
+          removePeerConnection(pc);
         }
       }
 
@@ -1592,7 +1699,10 @@
     var set = window.__THE_BOX_PCS__;
     if (!(set instanceof Set) || set.size === 0) return out;
 
-    var now = Date.now();
+    var now =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
     var pcs = [];
     var nominatedRtt = null;
     var succeededRtt = null;
@@ -1619,36 +1729,54 @@
       } catch (e) {
         continue;
       }
+      var flowSamples = statsSamples.get(pc);
+      if (!flowSamples) {
+        flowSamples = new Map();
+        statsSamples.set(pc, flowSamples);
+      }
+      var flows = [];
       report.forEach(function (stat) {
         if (stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video')) {
           /* Ignore inactive video streams that have not decoded anything yet. */
           if (!stat.bytesReceived && !stat.framesDecoded && !stat.framesPerSecond) return;
-          if (typeof stat.framesPerSecond === 'number') out.fps = stat.framesPerSecond;
-          if (typeof stat.framesDecoded === 'number') out.frames_decoded = stat.framesDecoded;
-          if (typeof stat.framesDropped === 'number') out.frames_dropped = stat.framesDropped;
-          if (typeof stat.packetsLost === 'number') out.packets_lost = stat.packetsLost;
-          if (typeof stat.jitter === 'number') out.jitter_ms = Math.round(stat.jitter * 1000);
-          if (typeof stat.frameWidth === 'number') out.width = stat.frameWidth;
-          if (typeof stat.frameHeight === 'number') out.height = stat.frameHeight;
+          var flowId = stat.id !== undefined && stat.id !== null ? String(stat.id) : 'video';
+          var bitrate = null;
+          if (typeof stat.bytesReceived === 'number') {
+            var prev = flowSamples.get(flowId);
+            if (prev) {
+              var dt = (now - prev.timestamp) / 1000;
+              if (dt > 0 && stat.bytesReceived >= prev.bytes) {
+                bitrate = Math.round(((stat.bytesReceived - prev.bytes) * 8) / 1000 / dt);
+              }
+            }
+            flowSamples.set(flowId, { timestamp: now, bytes: stat.bytesReceived });
+          }
+          var isActive =
+            stat.active === true ||
+            (stat.active === undefined &&
+              typeof stat.framesPerSecond === 'number' &&
+              stat.framesPerSecond > 0);
+          var codecName = '';
           if (stat.codecId && report.get) {
             try {
               var codec = report.get(stat.codecId);
-              if (codec && codec.mimeType) out.codec = String(codec.mimeType).replace('video/', '');
+              if (codec && codec.mimeType) codecName = String(codec.mimeType).replace('video/', '');
             } catch (e) {
               /* ignore */
             }
           }
-
-          if (typeof stat.bytesReceived === 'number') {
-            var prev = statsSamples.get(pc);
-            if (prev) {
-              var dt = (now - prev.timestamp) / 1000;
-              if (dt > 0 && stat.bytesReceived >= prev.bytes) {
-                out.bitrate_kbps = Math.round(((stat.bytesReceived - prev.bytes) * 8) / 1000 / dt);
-              }
-            }
-            statsSamples.set(pc, { timestamp: now, bytes: stat.bytesReceived });
-          }
+          flows.push({
+            active: isActive,
+            bitrate: bitrate,
+            framesPerSecond: typeof stat.framesPerSecond === 'number' ? stat.framesPerSecond : 0,
+            framesDecoded: typeof stat.framesDecoded === 'number' ? stat.framesDecoded : 0,
+            framesDropped: typeof stat.framesDropped === 'number' ? stat.framesDropped : 0,
+            packetsLost: typeof stat.packetsLost === 'number' ? stat.packetsLost : 0,
+            jitter_ms: typeof stat.jitter === 'number' ? Math.round(stat.jitter * 1000) : null,
+            width: typeof stat.frameWidth === 'number' ? stat.frameWidth : 0,
+            height: typeof stat.frameHeight === 'number' ? stat.frameHeight : 0,
+            codec: codecName
+          });
         } else if (stat.type === 'candidate-pair') {
           if (typeof stat.currentRoundTripTime === 'number') {
             var rtt = Math.round(stat.currentRoundTripTime * 1000);
@@ -1660,6 +1788,26 @@
           }
         }
       });
+
+      var activeFlow = null;
+      var lastDataFlow = null;
+      for (var f = 0; f < flows.length; f++) {
+        if (flows[f].active && !activeFlow) activeFlow = flows[f];
+        if (flows[f].bitrate !== null) lastDataFlow = flows[f];
+      }
+      var metricsFlow = activeFlow || lastDataFlow || (flows.length ? flows[flows.length - 1] : null);
+      if (metricsFlow) {
+        if (activeFlow && activeFlow.bitrate !== null) out.bitrate_kbps = activeFlow.bitrate;
+        else if (lastDataFlow) out.bitrate_kbps = lastDataFlow.bitrate;
+        out.fps = metricsFlow.framesPerSecond;
+        out.frames_decoded = metricsFlow.framesDecoded;
+        out.frames_dropped = metricsFlow.framesDropped;
+        out.packets_lost = metricsFlow.packetsLost;
+        if (metricsFlow.jitter_ms !== null) out.jitter_ms = metricsFlow.jitter_ms;
+        out.width = metricsFlow.width;
+        out.height = metricsFlow.height;
+        if (metricsFlow.codec) out.codec = metricsFlow.codec;
+      }
     }
 
     out.rtt_ms = nominatedRtt !== null ? nominatedRtt : succeededRtt;
@@ -1818,8 +1966,56 @@
       }
 
       try {
+        var REGION_FETCH_TIMEOUT_MS = 5000;
+        var REGION_TOTAL_TIMEOUT_MS = 15000;
+        var hasAbortController = typeof AbortController === 'function';
+        var globalDeadline = Date.now() + REGION_TOTAL_TIMEOUT_MS;
+
+        async function timedFetch(url, init) {
+          var remaining = globalDeadline - Date.now();
+          if (remaining <= 0) {
+            var expired = new Error('Tiempo de espera agotado');
+            expired.name = 'TimeoutError';
+            throw expired;
+          }
+          var timeoutMs = Math.min(REGION_FETCH_TIMEOUT_MS, remaining);
+          var controller = null;
+          var opts = init || {};
+          if (hasAbortController) {
+            controller = new AbortController();
+            var copy = {};
+            for (var key in opts) {
+              if (Object.prototype.hasOwnProperty.call(opts, key)) copy[key] = opts[key];
+            }
+            copy.signal = controller.signal;
+            opts = copy;
+          }
+          var timer = null;
+          var timeoutPromise = new Promise(function (resolve, reject) {
+            timer = setTimeout(function () {
+              timer = null;
+              try {
+                if (controller) controller.abort();
+              } catch (e) {
+                /* ignore abort error */
+              }
+              var err = new Error('Tiempo de espera agotado');
+              err.name = 'TimeoutError';
+              reject(err);
+            }, timeoutMs);
+          });
+          try {
+            return await Promise.race([nativeFetch(url, opts), timeoutPromise]);
+          } finally {
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+          }
+        }
+
         function loginXhome(useToken) {
-          return nativeFetch('https://xhome.gssv-play-prod.xboxlive.com/v2/login/user', {
+          return timedFetch('https://xhome.gssv-play-prod.xboxlive.com/v2/login/user', {
             method: 'POST',
             credentials: 'omit',
             headers: {
@@ -1859,14 +2055,18 @@
 
         var consoles = [];
         var seen = {};
+        var regionsAttempted = 0;
+        var regionsSucceeded = 0;
 
         for (var i = 0; i < ordered.length; i++) {
+          if (Date.now() >= globalDeadline) break;
           var region = ordered[i] || {};
           var baseUri = String(region.baseUri || '').replace(/\/+$/, '');
           if (!baseUri) continue;
+          regionsAttempted += 1;
 
           try {
-            var res = await nativeFetch(baseUri + '/v6/servers/home?mr=50', {
+            var res = await timedFetch(baseUri + '/v6/servers/home?mr=50', {
               credentials: 'omit',
               headers: {
                 Authorization: 'Bearer ' + gsToken,
@@ -1875,6 +2075,7 @@
             });
             if (!res.ok) continue;
             var data = await res.json();
+            regionsSucceeded += 1;
             var results = (data && (data.results || data.servers)) || [];
             for (var j = 0; j < results.length; j++) {
               var consoleInfo = normalizeConsole(results[j], region);
@@ -1887,6 +2088,16 @@
           }
 
           if (consoles.length > 0) break;
+        }
+
+        if (regionsSucceeded === 0) {
+          return {
+            ok: false,
+            error:
+              regionsAttempted > 0
+                ? 'No se pudo consultar ninguna región de Remote Play (' + regionsAttempted + ' intentada(s)).'
+                : 'No se pudieron obtener regiones de Remote Play.'
+          };
         }
 
         return { ok: true, consoles: consoles };
@@ -1963,6 +2174,7 @@
     var shmU32 = null;
     var shmF32 = null;
     var shmBuf = null;
+    var shmHandshakeTimer = null;
     var lastShmChange = [0, 0, 0, 0];
     var lastMasks = [0, 0, 0, 0];
     var EMPTY_GAMEPADS = [null, null, null, null];
@@ -1999,7 +2211,7 @@
         buttons.push({ pressed: false, touched: false, value: 0 });
       }
 
-      var lastRumble = { strong: 0, weak: 0, ts: 0 };
+      var lastRumble = { strong: 0, weak: 0, duration: 0, delay: 0, ts: 0, expiresAt: 0 };
 
       var gp = {
         id: 'Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b12)',
@@ -2023,21 +2235,32 @@
             /* Gamepad rumble is often re-sent every animation frame with the same
              * values; collapse those duplicates to avoid flooding the native IPC. */
             var now = Date.now();
+            var expiresAt = now + delay + duration;
             if (duration === 0 || (strong === 0 && weak === 0)) {
               lastRumble.strong = 0;
               lastRumble.weak = 0;
+              lastRumble.duration = 0;
+              lastRumble.delay = 0;
               lastRumble.ts = now;
+              lastRumble.expiresAt = now;
             } else {
               if (
                 now - lastRumble.ts < 35 &&
                 Math.abs(strong - lastRumble.strong) < 0.02 &&
-                Math.abs(weak - lastRumble.weak) < 0.02
+                Math.abs(weak - lastRumble.weak) < 0.02 &&
+                duration === lastRumble.duration &&
+                delay === lastRumble.delay &&
+                lastRumble.duration > 0 &&
+                now < lastRumble.expiresAt
               ) {
                 return Promise.resolve('complete');
               }
               lastRumble.strong = strong;
               lastRumble.weak = weak;
+              lastRumble.duration = duration;
+              lastRumble.delay = delay;
               lastRumble.ts = now;
+              lastRumble.expiresAt = expiresAt;
             }
 
             sendIpc({
@@ -2051,7 +2274,7 @@
             return Promise.resolve('complete');
           },
           reset: function () {
-            lastRumble = { strong: 0, weak: 0, ts: Date.now() };
+            lastRumble = { strong: 0, weak: 0, duration: 0, delay: 0, ts: Date.now(), expiresAt: 0 };
             sendIpc({
               cmd: 'gamepad_rumble',
               index: idx,
@@ -2248,6 +2471,11 @@
       window.chrome.webview &&
       typeof window.chrome.webview.addEventListener === 'function'
     ) {
+      shmHandshakeTimer = setTimeout(function () {
+        shmHandshakeTimer = null;
+        if (!shmU32) sendIpc({ cmd: 'gamepad_shm_ready', ready: false });
+      }, 2500);
+
       window.chrome.webview.addEventListener('sharedbufferreceived', function (e) {
         try {
           if (!e || !e.additionalData || e.additionalData.type !== 'the_box_gp_shm') return;
@@ -2259,6 +2487,11 @@
           shmF32 = new Float32Array(buf);
           lastShmChange = [0, 0, 0, 0];
           syncAllSlotsFromShm();
+          if (shmHandshakeTimer !== null) {
+            clearTimeout(shmHandshakeTimer);
+            shmHandshakeTimer = null;
+          }
+          sendIpc({ cmd: 'gamepad_shm_ready', ready: true });
         } catch (err) {
           /* ignore shared buffer errors */
         }

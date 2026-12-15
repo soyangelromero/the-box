@@ -3,10 +3,13 @@
  * Document-start bridge for "classic_better_xcloud" portal mode.
  *
  * - Guards top-level window only.
- * - Opt-out redirect from play.xbox.com -> www.xbox.com/play (loop guarded).
+ * - Blocks window.close() on the top-level portal window (except auth flows).
  * - Pre-seeds window.BX_FLAGS for Better xCloud.
  * - Mirrors Rust AppConfig into localStorage.BetterXcloud (non-destructive merge).
- * - Installs the native window.AppInterface bridge used by Better xCloud.
+ * - Leaves window.AppInterface unset so Better xCloud runs in native Windows
+ *   Desktop mode.
+ * - The classic-mode opt-out redirect (play.xbox.com -> www.xbox.com/play) is
+ *   handled by the native Rust navigation guard, not by this script.
  *
  * Zero dependencies. ES2020.
  */
@@ -60,91 +63,10 @@
     return c && typeof c === 'object' ? c : initialCfg;
   }
 
-  function sendIpc(payload) {
-    try {
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {
-        window.ipc.postMessage(JSON.stringify(payload));
-        return true;
-      }
-    } catch (e) {
-      /* IPC channel not ready yet */
-    }
-    return false;
-  }
-
   var cfg = getCfg();
 
   /* ------------------------------------------------------------------ *
-   * 1. Opt-out redirect with loop guard                                 *
-   * ------------------------------------------------------------------ */
-  var pathname = String(location.pathname || '').toLowerCase();
-  if (
-    cfg.portal_mode === 'classic_better_xcloud' &&
-    HOST === 'play.xbox.com' &&
-    pathname.indexOf('/migration/clear') === -1 &&
-    !/\/remoteplay(?:\/|$)/i.test(pathname) &&
-    pathname.indexOf('/consoles/launch/') === -1 &&
-    pathname.indexOf('/launch/') === -1
-  ) {
-    var STORAGE_KEY = '__the_box_optout';
-    var WINDOW_MS = 90000;
-    var MAX_ATTEMPTS = 12;
-
-    // Sliding window of attempt timestamps (ms). Tolerate corrupted or
-    // legacy-shaped data by treating anything that is not an array of
-    // finite numbers as an empty history.
-    var attempts = [];
-    try {
-      var parsed = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');
-      if (Array.isArray(parsed)) {
-        attempts = parsed.filter(function (ts) {
-          return typeof ts === 'number' && isFinite(ts);
-        });
-      }
-    } catch (e) {
-      attempts = [];
-    }
-
-    var now = Date.now();
-    // Prune attempts older than the sliding window.
-    attempts = attempts.filter(function (ts) {
-      return now - ts <= WINDOW_MS;
-    });
-
-    if (attempts.length >= MAX_ATTEMPTS) {
-      // Looping: notify once and stay on play.xbox.com instead of redirecting.
-      sendIpc({
-        cmd: 'bx_notification',
-        level: 'warn',
-        message:
-          'Microsoft redirigió a play.xbox.com repetidamente. Cambia a modo play.xbox.com en F9 si el opt-out fue deshabilitado.'
-      });
-    } else {
-      attempts.push(now);
-      try {
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(attempts));
-      } catch (e) {
-        /* storage disabled */
-      }
-      try {
-        window.stop();
-      } catch (e) {
-        /* stop() unavailable */
-      }
-      var locale = cfg.site_locale || 'es-ES';
-      var returnUrl = 'https://www.xbox.com/' + locale + '/play';
-      try {
-        location.replace(
-          'https://play.xbox.com/migration/clear?returnUrl=' + encodeURIComponent(returnUrl)
-        );
-      } catch (e) {
-        /* navigation blocked */
-      }
-    }
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 2. Pre-seed Better xCloud flags                                     *
+   * 1. Pre-seed Better xCloud flags                                     *
    * ------------------------------------------------------------------ */
   if (HOST === 'www.xbox.com' && cfg.portal_mode === 'classic_better_xcloud') {
     var flags = window.BX_FLAGS;
@@ -159,7 +81,7 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * 3. Sync Rust config -> localStorage.BetterXcloud                    *
+   * 2. Sync Rust config -> localStorage.BetterXcloud                    *
    * ------------------------------------------------------------------ */
   function resolutionToBx(value) {
     if (value === 'p1080_hq') return '1080p-hq';
@@ -199,6 +121,7 @@
       data['server.ipv6.prefer'] = !!cfg.prefer_ipv6;
       data['xhome.ipv6.prefer'] = !!cfg.remote_play_prefer_ipv6;
       data['nativeMkb.mode'] = cfg.native_mkb_mode || 'default';
+      // Classic Better xCloud caps the max bitrate at 15,360 kbps (15,360,000 bps).
       if (typeof cfg.max_video_bitrate_kbps === 'number' && cfg.max_video_bitrate_kbps > 0) {
         data['stream.video.maxBitrate'] = Math.min(cfg.max_video_bitrate_kbps * 1000, 15360000);
       } else {
