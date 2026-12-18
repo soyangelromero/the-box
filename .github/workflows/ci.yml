@@ -47,6 +47,12 @@ jobs:
           node --check assets/js/the_box_core.js
           node --check assets/js/overlay_ui.js
 
+      - name: Test panel behavior
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/panel" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
+          $env:NODE_PATH = "$env:RUNNER_TEMP/panel/node_modules"
+          node --test tests/panel.test.cjs
+
       - name: Build release binary
         run: cargo build --release
 

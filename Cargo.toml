@@ -1,6 +1,6 @@
 [package]
 name = "the-box"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client in Rust"
@@ -12,6 +12,8 @@ keywords = ["xbox", "xcloud", "remote-play", "webview2", "game-streaming"]
 categories = ["gui", "multimedia::video"]
 
 [dependencies]
+sha2 = "0.11"
+semver = "1"
 tao = "0.38"
 wry = "0.58"
 webview2-com = "0.39"

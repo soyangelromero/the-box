@@ -32,6 +32,7 @@ flowchart LR
 | [webview_net.rs](../src/webview_net.rs) | WebView2 hooks, request filters, redirect guard, document scripts, shared buffer and suspension. |
 | [gamepad.rs](../src/gamepad.rs) | XInput polling, standard button mapping, snapshot transport and rumble scheduling. |
 | [regions.rs](../src/regions.rs) | Country presets, region catalog and parallel TCP probes. |
+| [app_update.rs](../src/app_update.rs) | Native release selection, SHA-256 verification and executable replacement. |
 | [bx_updater.rs](../src/bx_updater.rs) | Release discovery, download validation, cache recovery and userscript wrapper. |
 | [tray.rs](../src/tray.rs) | Generated icon, menu and action mapping. |
 | [win_opt.rs](../src/win_opt.rs) | Priority, sleep prevention, memory measurement and working-set trimming. |
@@ -39,7 +40,7 @@ flowchart LR
 | Web asset | Responsibility |
 | --- | --- |
 | [splash.html](../assets/splash.html) | Local startup screen shown before navigation. |
-| [bx_bridge.js](../assets/js/bx_bridge.js) | Classic mode flags and mapping settings into Better xCloud storage. |
+| [bx_bridge.js](../assets/js/bx_bridge.js) | Classic mode flags and window-close handling. Leaves userscript storage untouched. |
 | [the_box_core.js](../assets/js/the_box_core.js) | Fetch, XHR and WebRTC hooks, Remote Play discovery, stream state and gamepad API. |
 | [overlay_ui.js](../assets/js/overlay_ui.js) | Closed shadow root containing the panel, launcher, HUD and notifications. |
 
@@ -60,7 +61,7 @@ The core captures the browser APIs before the userscript can wrap them.
 | Mode | URL | Streaming behavior |
 | --- | --- | --- |
 | `play_xbox` | `https://play.xbox.com/<locale>` | The core can adjust play requests, streaming configuration, ICE candidates and SDP. |
-| `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The bridge prepares Better xCloud settings. When the userscript is active, the core retains passive observers for regions and stream state. |
+| `classic_better_xcloud` | `https://www.xbox.com/<locale>/play` | The bridge prepares runtime flags. When the userscript is active, the core retains passive observers for regions and stream state. |
 
 In classic mode, the native navigation guard catches redirects to the modern portal.
 It exempts migration, Remote Play and launch routes. The host waits **500 ms** after
@@ -69,9 +70,9 @@ A sliding limit of 12 redirects per 90 seconds lets navigation proceed if the lo
 
 ### Requests and latency
 
-- WebView2 applies `X-Forwarded-For` to selected portal and streaming authentication requests when a country override is active. Emerald also receives `Forwarded`. The authentication filter excludes `xhome` hosts.
+- WebView2 applies `X-Forwarded-For` to selected portal and streaming authentication requests when a country override is active. Emerald also receives `Forwarded`. The native authentication filter excludes `xhome` hosts and classic mode, where Better xCloud or the JavaScript fallback handles login.
 - With telemetry blocking enabled, matching requests receive a local response. Modern mode allows Iris (`arc.msn.com`) because the home layout depends on it.
-- The region probe resolves each host and tries up to two addresses on TCP port 443, preferring IPv4. Each attempt has a 1,200 ms timeout. The panel matches results to the catalog and leaves selection to the user.
+- The region probe resolves each host and tries up to two addresses on TCP port 443, preferring IPv4. Each attempt has a 1,200 ms timeout. The panel can select the fastest response among discovered regions, falling back to the catalog before discovery. Changes remain pending until saved.
 - Remote Play retries specific console wake failures. The HUD samples live WebRTC statistics once per second while visible.
 
 ## Messages and settings

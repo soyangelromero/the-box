@@ -32,6 +32,7 @@
 //! buffer is released. Network and memory helpers use short-lived threads and
 //! return their results through the event proxy.
 
+mod app_update;
 mod atomic_file;
 mod bx_updater;
 mod config;
@@ -79,6 +80,7 @@ const DEFAULT_WINDOW_TITLE: &str = "The Box — Xbox Cloud Gaming & Remote Play"
 enum UserEvent {
     Ipc(String),
     TrayMenu(MenuId),
+    AppUpdated(Result<Option<app_update::Download>, String>),
     PingDone(Vec<regions::RegionPingResult>),
     BxUpdateDone(Result<BxScriptStatus, String>),
     MemoryMeasured(MemorySnapshot),
@@ -146,6 +148,9 @@ fn build_document_bundle(config: &AppConfig, bx_cached_raw: Option<&str>) -> Str
     let mut out = String::with_capacity(64 * 1024 + extra);
     out.push_str(&ipc::config_bootstrap_script(config));
     out.push('\n');
+    out.push_str("window.__THE_BOX_DEFAULTS__ = ");
+    out.push_str(&serde_json::to_string(&AppConfig::default()).expect("serialize defaults"));
+    out.push_str(";\n");
     out.push_str(BX_BRIDGE_JS);
     out.push('\n');
     out.push_str(THE_BOX_CORE_JS);
@@ -498,6 +503,12 @@ fn toggle_fullscreen(state: &mut AppState, window: &tao::window::Window, webview
     send_host_event(webview, &state.sync_event());
 }
 
+fn download_update(sender: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let _ = sender.send_event(UserEvent::AppUpdated(app_update::download()));
+    });
+}
+
 fn main() {
     // Preserve the existing configuration, login session and cached script
     // when upgrading from the pre-rename data directory.
@@ -516,6 +527,9 @@ fn main() {
         .build(&event_loop)
         .expect("No se pudo crear la ventana principal");
 
+    if initial_config.start_fullscreen {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    }
     let mut web_context = WebContext::new(Some(config::webview_data_dir()));
     let ipc_proxy = proxy.clone();
     let chromium_args = webview_net::build_chromium_args(initial_config.low_latency_flags);
@@ -604,12 +618,12 @@ fn main() {
     );
 
     let mut state = AppState {
+        is_fullscreen: initial_config.start_fullscreen,
         config: initial_config,
         bx_status,
         bx_cached_raw,
         discovered_regions: Vec::new(),
         last_memory: MemorySnapshot::default(),
-        is_fullscreen: false,
         is_streaming: false,
         is_window_visible: true,
         is_webview_suspended: false,
@@ -632,7 +646,11 @@ fn main() {
         }
     }
 
-    let app_tray = match AppTray::new() {
+    // Only the native tray can enable executable updates. Keep this outside
+    // AppConfig so a web page cannot opt the user in via update_config.
+    let update_flag = config::app_data_dir().join("auto-update.enabled");
+    let automatic = update_flag.is_file();
+    let app_tray = match AppTray::new(automatic) {
         Ok(tray) => Some(tray),
         Err(err) => {
             state.startup_notice = Some(format!("No se pudo crear la bandeja: {err}"));
@@ -644,6 +662,11 @@ fn main() {
         let _ = tray_proxy.send_event(UserEvent::TrayMenu(event.id));
     })));
 
+    let mut updating_app = automatic;
+    let mut startup_check = automatic;
+    if automatic {
+        download_update(proxy.clone());
+    }
     let watchdog_proxy = proxy.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -920,6 +943,19 @@ fn main() {
                         }
                     }
                 }
+                UserEvent::AppUpdated(result) => {
+                    updating_app = false;
+                    let silent = std::mem::take(&mut startup_check);
+                    if silent && !update_flag.is_file() {
+                        return;
+                    }
+                    match result.and_then(|item| item.map(app_update::finish).transpose()) {
+                        Ok(Some(version)) => send_toast(&webview, "info", format!("The Box {version} instalado. Se activará al volver a abrir la aplicación.")),
+                        Ok(None) if silent => {}
+                        Ok(None) => send_toast(&webview, "info", "The Box está al día"),
+                        Err(err) => send_toast(&webview, "error", format!("No se pudo actualizar The Box: {err}")),
+                    }
+                }
                 UserEvent::TrayMenu(menu_id) => {
                     let Some(action) = app_tray
                         .as_ref()
@@ -967,6 +1003,27 @@ fn main() {
                         TrayAction::Reload => {
                             classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                             let _ = webview.evaluate_script("location.reload();");
+                        }
+                        TrayAction::UpdateApp => {
+                            if !updating_app {
+                                updating_app = true;
+                                send_toast(&webview, "info", "Buscando actualizaciones de The Box…");
+                                download_update(proxy.clone());
+                            }
+                        }
+                        TrayAction::ToggleUpdates => {
+                            if let Some(tray) = &app_tray {
+                                let enabled = tray.auto_updates.is_checked();
+                                let saved = if enabled {
+                                    std::fs::write(&update_flag, [])
+                                } else {
+                                    std::fs::remove_file(&update_flag)
+                                };
+                                if let Err(error) = saved {
+                                    tray.auto_updates.set_checked(update_flag.is_file());
+                                    send_toast(&webview, "error", format!("No se pudo guardar la preferencia: {error}"));
+                                }
+                            }
                         }
                         TrayAction::Quit => {
                             quit_app(&gamepad_bridge, control_flow);

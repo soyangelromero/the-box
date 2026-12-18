@@ -22,7 +22,7 @@ pub const SCRIPT_FILENAME: &str = "better-xcloud.user.js";
 /// Filename of the cached metadata.
 pub const META_FILENAME: &str = "better-xcloud.meta.json";
 
-const USER_AGENT: &str = "the-box/0.1";
+const USER_AGENT: &str = concat!("the-box/", env!("CARGO_PKG_VERSION"));
 const REQUEST_TIMEOUT_SECS: u64 = 25;
 const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 const MIN_SCRIPT_BYTES: usize = 10_000;
@@ -263,7 +263,7 @@ struct ReleaseAsset {
     browser_download_url: Option<String>,
 }
 
-fn build_agent() -> Agent {
+pub(crate) fn build_agent() -> Agent {
     let config = Config::builder()
         .timeout_global(Some(Duration::from_secs(REQUEST_TIMEOUT_SECS)))
         .tls_config(

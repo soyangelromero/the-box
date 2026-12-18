@@ -11,7 +11,7 @@ Compare streaming regions, tune video quality and check live network stats witho
 
 ![The Box overlay switching between Stream, Regions and Remote Play alongside a sample statistics HUD](docs/assets/demo.gif)
 
-*English mockup with sample readings. The app's controls are currently in Spanish.*
+*Earlier English mockup with sample readings. The current panel adapts to the active engine. The app's controls are currently in Spanish.*
 [View the still image](docs/assets/panel.png)
 
 ## Install
@@ -52,24 +52,24 @@ round-trip time (RTT), packets lost and resolution.
 2. Press **Ctrl + Shift + R** to open **Remote Play**.
 3. Use the top button to find your consoles, then select the one you want to play on.
 
-Remote Play has its own resolution and IPv6 preferences. Changing them leaves your cloud video settings alone.
+Remote Play has independent resolution, IPv6, bitrate and codec preferences. Changing them leaves your cloud video settings alone.
 
 ### Compare regions
 
-Press **F9** and open the first tab. Run the latency test to compare 19 Azure regions.
+Press **F9** and open **Regiones** (or **Red** in classic mode). Run the latency test to compare 19 Azure regions.
 The numbers measure TCP connection time from your PC. Use the HUD to check RTT during a real stream.
 
-Select a region to try it, or leave the choice on `default`.
-**Choosing a region also saves your other pending panel edits.** Apply changes between games because the portal may reload.
+With The Box, choose **Elegir la más rápida** to select the fastest responding region and **Guardar cambios** to apply it.
+With Better xCloud, use its own region selector. The Box keeps the latency table available for comparison.
 
 ## What you can adjust
 
 | Panel tab | Controls |
 | --- | --- |
-| Regions | Compare latency, choose a preferred region and set the catalog country. |
-| Stream | Switch portals, request up to 1080p HQ, set a bitrate cap and adjust codec, input and vibration preferences. |
-| Remote Play | Find a console, set its resolution and choose whether to prefer IPv6. |
-| Performance | Inspect memory use, adjust process priority, toggle the HUD and update Better xCloud. |
+| General | Switch portals, start fullscreen, update Better xCloud or open its settings. Native video settings appear when The Box manages the stream. |
+| Regions / Network | Measure latency and change the portal country override. |
+| Remote Play | Find a console and configure the native console profile when available. |
+| Performance | Inspect memory, controller and decoder details, adjust priority and toggle the HUD. |
 
 **Controllers.** The Box reads up to four XInput controllers and supports dual rumble.
 Switching away from the window releases input and stops vibration.
@@ -77,6 +77,8 @@ Switching away from the window releases input and stops vibration.
 **Portal choice.** The default portal uses The Box's own streaming controls.
 Classic mode loads `www.xbox.com/play` with [Better xCloud](https://github.com/redphx/better-xcloud)
 by redphx. The app downloads and caches this separately licensed userscript at runtime.
+While it runs, **F9 → Ajustes de Better xCloud** opens its settings. The Box leaves its saved preferences untouched.
+If the script is unavailable, the native controls return.
 
 **Region settings.** The default country override is `us`. Choose `off` to use your normal location.
 The override changes selected request headers. It does not hide your IP or route traffic through a VPN.
@@ -93,7 +95,9 @@ Check the applicable service terms and use only content you are entitled to acce
 | `Esc` | Close the panel |
 
 The system tray menu can restore a hidden window, open the panel, switch portals,
-reload the page, trim memory or quit the app.
+reload the page, trim memory or [update The Box](docs/CONFIGURATION.md#the-box-updates).
+The launcher hides during play. Open **F9** and use **LB/RB** to change tabs, the **D-pad** to move or adjust values,
+**A** to activate and **B** to close. Use the keyboard for text fields.
 
 ## Settings and privacy
 

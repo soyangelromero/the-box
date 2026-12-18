@@ -50,9 +50,8 @@
     low_latency_flags: true
   };
 
-  // Effective maximum video bitrate per portal mode (kbps).
-  var BITRATE_MAX_PLAY_XBOX = 25000;
-  var BITRATE_MAX_CLASSIC_BX = 15360;
+  // The Box controls only the native profile. BX manages its own limits.
+  var MAX_BITRATE = 25000;
 
   var AZURE_REGIONS = [
     ['EastUS', '🇺🇸 East US'],
@@ -259,6 +258,18 @@
       case 'ping_results':
         state.lastPingResults = ev.results || [];
         renderPing(state.lastPingResults);
+        if (chooseFastest) {
+          chooseFastest = false;
+          getEl('fastBtn').disabled = false;
+          if (!bxActive() && !getEl('panel').classList.contains('hidden')) {
+            var best = fastestRegion(state.lastPingResults, state.discovered);
+            if (best) {
+              setValue('regionSel', best.id);
+              panelDirty = true;
+              toast('info', best.id + ' · ' + best.latency_ms + ' ms. Guarda para aplicar.');
+            } else toast('warn', 'No se encontraron regiones disponibles con latencia válida.');
+          }
+        }
         break;
 
       case 'memory_stats':
@@ -375,38 +386,34 @@
     if (el) el.checked = !!checked;
   }
 
-  function bitrateMaxForMode(mode) {
-    return mode === 'classic_better_xcloud' ? BITRATE_MAX_CLASSIC_BX : BITRATE_MAX_PLAY_XBOX;
+  function clampBitrateKbps(value) {
+    return Math.max(0, Math.min(MAX_BITRATE, parseInt(value, 10) || 0));
   }
 
-  function clampBitrateKbps(value, mode) {
-    var n = parseInt(value, 10);
-    if (!isFinite(n) || n <= 0) return 0;
-    var max = bitrateMaxForMode(mode);
-    return n > max ? max : n;
+  function bxActive() {
+    return state.cfg.portal_mode === 'classic_better_xcloud' && window.__THE_BOX_BX_ACTIVE__ === true;
   }
 
-  function syncBitrateControl(mode, value, notify) {
-    var max = bitrateMaxForMode(mode);
-    var raw = parseInt(value, 10);
-    if (!isFinite(raw) || raw < 0) raw = 0;
-    var clamped = raw > max ? max : raw;
-    var range = getEl('bitrateRange');
-    if (range) {
-      range.max = String(max);
-      range.value = String(clamped);
+  function refreshEngine() {
+    var active = bxActive();
+    getEl('panel').classList.toggle('bx-active', active);
+    setText('engineNote', active
+      ? 'Better xCloud gestiona la región de juego, el vídeo y los controles del stream.'
+      : state.cfg.portal_mode === 'classic_better_xcloud'
+        ? 'Better xCloud no está activo en esta página. The Box gestiona el stream.'
+        : 'The Box gestiona el stream en el portal moderno.');
+    setText('regionsTab', active ? 'Red' : 'Regiones');
+    setText('streamTab', active ? 'General' : 'General y vídeo');
+  }
+
+  function openBetterSettings() {
+    var button = document.querySelector('.bx-header-settings-button');
+    if (!bxActive() || !button || button.disabled) {
+      toast('warn', 'Abre los ajustes de Better xCloud desde la cabecera del portal al volver al inicio.');
+      return;
     }
-    setText('bitrateVal', clamped + ' kbps');
-    setText(
-      'bitrateHint',
-      mode === 'classic_better_xcloud'
-        ? 'Máximo efectivo en modo clásico (Better xCloud): 15.360 kbps · 0 = automático'
-        : 'Máximo efectivo en modo play.xbox.com: 25.000 kbps · 0 = automático'
-    );
-    if (notify && raw > max) {
-      toast('warn', 'Bitrate máximo ajustado a ' + max + ' kbps para el modo seleccionado.');
-    }
-    return clamped;
+    closePanel();
+    button.click();
   }
 
   /* ------------------------------------------------------------------ *
@@ -444,7 +451,7 @@
       dotClass = 'err';
     }
     setText('bxStatusText', text);
-    setText('bxPath', status.path || '');
+    getEl('bxUpdateBtn').disabled = !!status.updating;
 
     var dot = getEl('bxDot');
     if (dot) {
@@ -498,6 +505,16 @@
       if (display && (display.indexOf(key) >= 0 || key.indexOf(display) >= 0)) return item;
     }
     return null;
+  }
+
+  var chooseFastest = false;
+  function fastestRegion(results, discovered) {
+    var available = new Set(discovered.map(function (r) { return normalizeKey(r.name); }));
+    return results.reduce(function (best, item) {
+      if (!item.id || !Number.isFinite(item.latency_ms) || item.latency_ms < 0) return best;
+      if (available.size && !available.has(normalizeKey(item.id))) return best;
+      return !best || item.latency_ms < best.latency_ms ? item : best;
+    }, null);
   }
 
   function pingClass(ms) {
@@ -565,11 +582,13 @@
     setValue('localeInput', cfg.site_locale || 'es-ES');
     setValue('resSel', cfg.stream_resolution || 'auto');
     setValue('codecSel', cfg.codec_profile || 'default');
-    syncBitrateControl(
-      cfg.portal_mode || 'play_xbox',
-      typeof cfg.max_video_bitrate_kbps === 'number' ? cfg.max_video_bitrate_kbps : 0,
-      false
-    );
+    refreshEngine();
+    setValue('bitrateRange', cfg.max_video_bitrate_kbps || 0);
+    setText('bitrateVal', (cfg.max_video_bitrate_kbps || 0) + ' kbps');
+    setValue('rpBitrate', cfg.remote_play_max_video_bitrate_kbps ?? '');
+    setValue('rpCodec', cfg.remote_play_codec_profile ?? '');
+    setChecked('autoBx', cfg.auto_update_bx);
+    setChecked('startFullscreen', cfg.start_fullscreen);
     setChecked('ipv6Chk', cfg.prefer_ipv6);
     setChecked('vibChk', cfg.enable_vibration !== false);
     setValue('mkbSel', cfg.native_mkb_mode || 'default');
@@ -661,16 +680,114 @@
   /* ------------------------------------------------------------------ *
    * Panel / tabs                                                        *
    * ------------------------------------------------------------------ */
+  function readPads() {
+    try {
+      return Array.from(window.__THE_BOX_READ_PADS__ ? window.__THE_BOX_READ_PADS__() : navigator.getGamepads())
+        .filter(function (pad) { return pad && pad.connected; });
+    } catch (e) { return []; }
+  }
+
+  async function refreshDiagnostics() {
+    var pads = readPads();
+    setText('padInfo', pads.length ? pads.map(function (p) {
+      return 'Mando ' + (p.index + 1) + (p.__theBoxBridge ? ' · XInput' : ' · WebView2');
+    }).join(' / ') : 'Sin mandos detectados');
+    setText('decoderInfo', 'Decodificador · sin datos de vídeo');
+    try {
+      var stats = await window.__THE_BOX_GET_STATS__();
+      if (!stats || !stats.active) return;
+      var label = stats.decoder || 'no informado';
+      if (typeof stats.power_efficient === 'boolean') label += stats.power_efficient ? ' · eficiente' : ' · sin eficiencia indicada';
+      setText('decoderInfo', 'Decodificador · ' + label + (stats.codec ? ' · ' + stats.codec : ''));
+    } catch (e) { /* Some sessions do not expose decoder details. */ }
+  }
+
+  var padFrame = 0;
+  var lastButton = -1;
+  var repeatAt = 0;
+  function stopPadNavigation() {
+    window.__THE_BOX_PANEL_OPEN__ = false;
+    cancelAnimationFrame(padFrame);
+    padFrame = 0;
+    lastButton = -1;
+    var prev = root.querySelector('.pad-focus');
+    if (prev) prev.classList.remove('pad-focus');
+  }
+
+  function startPadNavigation() {
+    if (padFrame) return;
+    window.__THE_BOX_PANEL_OPEN__ = true;
+    function poll(now) {
+      padFrame = requestAnimationFrame(poll);
+      if (!document.hasFocus()) return;
+      var key = -1;
+      var pads = readPads();
+      for (var i = 0; i < pads.length && key === -1; i++) {
+        var pad = pads[i];
+        key = [1, 0, 4, 5, 12, 13, 14, 15].find(function (k) {
+          return pad.buttons[k] && pad.buttons[k].pressed;
+        }) ?? -1;
+        if (key === -1 && Math.abs(pad.axes[1]) > 0.65) key = pad.axes[1] < 0 ? 12 : 13;
+      }
+      if (key === lastButton && (key < 12 || now < repeatAt)) return;
+      repeatAt = now + (key === lastButton ? 100 : 400);
+      lastButton = key;
+      if (key >= 0) handlePad(key);
+    }
+    padFrame = requestAnimationFrame(poll);
+  }
+
+  function handlePad(key) {
+    if (key === 1) return closePanel();
+    var panel = getEl('panel');
+    var tabs = Array.from(panel.querySelectorAll('.tab'));
+    var prev = panel.querySelector('.pad-focus');
+    if (prev) prev.classList.remove('pad-focus');
+    var el = root.activeElement;
+    if (key === 4 || key === 5) {
+      var index = tabs.indexOf(panel.querySelector('.tab.active'));
+      el = tabs[(index + (key === 4 ? -1 : 1) + tabs.length) % tabs.length];
+      el.click();
+    } else {
+      var items = Array.from(panel.querySelectorAll('input,select,button')).filter(function (item) {
+        return !item.disabled && item.getClientRects().length;
+      });
+      if (!items.length) return;
+      var pos = items.indexOf(el);
+      if (pos < 0) el = panel.querySelector('.tab.active');
+      else if (key === 12 || key === 13) el = items[(pos + (key === 12 ? -1 : 1) + items.length) % items.length];
+      else if (key === 0 && el.tagName !== 'SELECT') return el.click();
+      else {
+        var delta = key === 14 ? -1 : 1;
+        if (el.tagName === 'SELECT') el.selectedIndex = (el.selectedIndex + delta + el.length) % el.length;
+        else if (el.type === 'range' || el.type === 'number') {
+          el.value = clampBitrateKbps(Number(el.value) + delta * 500);
+        } else if (el.type === 'checkbox') return el.click();
+        else return;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    el.classList.add('pad-focus');
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: 'nearest' });
+  }
+
   function openPanel() {
     ensureMounted();
     var panel = getEl('panel');
     if (!panel) return;
+    refreshEngine();
     panel.classList.remove('hidden');
+    startPadNavigation();
     if (!state.synced) ipc({ cmd: 'get_state' });
   }
 
   function closePanel() {
-    panelDirty = false;
+    if (!mounted) return;
+    stopPadNavigation();
+    chooseFastest = false;
+    getEl('fastBtn').disabled = false;
     var panel = getEl('panel');
     if (panel) panel.classList.add('hidden');
   }
@@ -696,6 +813,7 @@
 
     if (name === 'regions') renderDiscovered();
     if (name === 'perf') {
+      refreshDiagnostics();
       renderMemory();
       renderBx();
     }
@@ -718,21 +836,26 @@
     var cfg = clone(state.cfg);
     cfg.bypass_country = val('bypassSel', 'off') || 'off';
     cfg.custom_bypass_ip = String(val('bypassIp', '') || '').trim();
-    cfg.preferred_region = val('regionSel', 'default') || 'default';
+    if (!bxActive()) cfg.preferred_region = val('regionSel', 'default') || 'default';
 
     var mode = val('modeSel', 'play_xbox') || 'play_xbox';
     cfg.portal_mode = mode;
     cfg.site_locale = String(val('localeInput', 'es-ES') || '').trim() || 'es-ES';
-    cfg.stream_resolution = val('resSel', 'auto') || 'auto';
-    cfg.max_video_bitrate_kbps = clampBitrateKbps(val('bitrateRange', '0'), mode);
-    cfg.codec_profile = val('codecSel', 'default') || 'default';
-    cfg.prefer_ipv6 = isChecked('ipv6Chk', false);
+    if (!bxActive()) {
+      cfg.stream_resolution = val('resSel', 'auto') || 'auto';
+      cfg.max_video_bitrate_kbps = clampBitrateKbps(val('bitrateRange', '0'));
+      cfg.codec_profile = val('codecSel', 'default') || 'default';
+      cfg.prefer_ipv6 = isChecked('ipv6Chk', false);
+      cfg.native_mkb_mode = val('mkbSel', 'default') || 'default';
+      cfg.remote_play_resolution = val('rpResSel', 'auto') || 'auto';
+      cfg.remote_play_prefer_ipv6 = isChecked('rpIpv6Chk', false);
+      cfg.remote_play_codec_profile = val('rpCodec', '') || null;
+      var rate = val('rpBitrate', '');
+      cfg.remote_play_max_video_bitrate_kbps = rate === '' ? null : clampBitrateKbps(rate);
+    }
     cfg.enable_vibration = isChecked('vibChk', true);
-    cfg.native_mkb_mode = val('mkbSel', 'default') || 'default';
-
-    cfg.remote_play_resolution = val('rpResSel', 'auto') || 'auto';
-    cfg.remote_play_prefer_ipv6 = isChecked('rpIpv6Chk', false);
-
+    cfg.auto_update_bx = isChecked('autoBx', true);
+    cfg.start_fullscreen = isChecked('startFullscreen', false);
     cfg.process_priority = val('prioSel', 'normal') || 'normal';
     cfg.prevent_sleep = isChecked('sleepChk', true);
     cfg.block_telemetry = isChecked('teleChk', true);
@@ -743,10 +866,18 @@
   }
 
   function applyDraft(cfg) {
-    state.cfg = cfg;
-    panelDirty = false;
-    syncBitrateControl(cfg.portal_mode, cfg.max_video_bitrate_kbps, false);
-    ipc({ cmd: 'update_config', config: cfg, reload: true });
+    if (state.streamActive && cfg.portal_mode !== state.cfg.portal_mode) {
+      toast('warn', 'Termina la partida antes de cambiar de portal.');
+      return;
+    }
+    if (state.streamActive && cfg.site_locale !== state.cfg.site_locale) {
+      toast('warn', 'Termina la partida antes de cambiar el idioma del portal.');
+      return;
+    }
+    if (ipc({ cmd: 'update_config', config: cfg, reload: !state.streamActive })) {
+      panelDirty = false;
+      if (state.streamActive) toast('info', 'Los cambios de vídeo se aplicarán en la siguiente sesión.');
+    }
   }
 
   function saveAll() {
@@ -754,7 +885,7 @@
   }
 
   function useRegion(name) {
-    if (!name) return;
+    if (!name || bxActive()) return;
     var select = getEl('regionSel');
     var resolved = name;
     if (select) {
@@ -763,10 +894,8 @@
       ensureOption(select, resolved);
       select.value = resolved;
     }
-    // Apply the full draft so pending edits in other fields are not lost.
-    var cfg = collectConfig();
-    cfg.preferred_region = resolved;
-    applyDraft(cfg);
+    panelDirty = true;
+    toast('info', 'Región seleccionada. Guarda para aplicar.');
   }
 
   /* ------------------------------------------------------------------ *
@@ -949,9 +1078,11 @@
       '.pill{position:fixed;bottom:16px;right:16px;pointer-events:auto;cursor:pointer;background:rgba(15,17,21,.94);border:1px solid #107c10;border-radius:999px;padding:7px 14px;font-size:12px;font-weight:600;letter-spacing:.3px;color:#e7eaf0;opacity:.92;transition:opacity .15s ease,transform .15s ease;user-select:none;box-shadow:0 4px 18px rgba(0,0,0,.55);display:flex;align-items:center;gap:7px}',
       '.pill:hover{opacity:1;transform:translateY(-1px);border-color:#2bd82b}',
       '.pill-dot{width:8px;height:8px;border-radius:50%;background:#2bd82b;box-shadow:0 0 8px #2bd82b;display:inline-block}',
-      '.pill.streaming{opacity:.28;pointer-events:auto;padding:5px 10px;font-size:11px}',
-      '.pill.streaming:hover{opacity:1;border-color:#2bd82b}',
-      '.panel{position:fixed;bottom:58px;right:16px;width:400px;max-width:calc(100vw - 32px);max-height:calc(100vh - 76px);display:flex;flex-direction:column;background:#0f1115;border:1px solid #262c38;border-radius:12px;pointer-events:auto;box-shadow:0 16px 48px rgba(0,0,0,.72);overflow:hidden}',
+      '.pill.streaming,.bx-active .native-only,.bx-active .ping-table tr>:last-child,.bx-active #discoveredList .mini,.panel:not(.bx-active) .bx-only{display:none!important}',
+      '.panel :focus-visible,.panel .pad-focus{outline:2px solid #63dc75;outline-offset:2px}',
+      '.footer{display:flex;gap:8px;padding:10px 12px;border-top:1px solid #262c38}',
+      '.footer .primary{flex:1}',
+      '.panel{position:fixed;bottom:58px;right:16px;width:440px;max-width:calc(100vw - 32px);max-height:calc(100vh - 76px);display:flex;flex-direction:column;background:#0f1115;border:1px solid #262c38;border-radius:12px;pointer-events:auto;box-shadow:0 16px 48px rgba(0,0,0,.72);overflow:hidden}',
       '.head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#141821;border-bottom:1px solid #232a36}',
       '.brand{display:flex;align-items:center;gap:7px;font-weight:600;font-size:13px}',
       '.logo{color:#2bd82b;font-size:10px}',
@@ -1042,15 +1173,16 @@
       '    <button class="icon" id="closeBtn" title="Cerrar (Esc)">✕</button>',
       '  </div>',
       '  <div class="tabs" id="tabs">',
-      '    <button class="tab active" data-tab="regions">Regiones</button>',
-      '    <button class="tab" data-tab="stream">Stream</button>',
+      '    <button class="tab active" id="streamTab" data-tab="stream">General</button>',
+      '    <button class="tab" id="regionsTab" data-tab="regions">Regiones</button>',
       '    <button class="tab" data-tab="remote">Remote Play</button>',
       '    <button class="tab" data-tab="perf">Rendimiento</button>',
       '  </div>',
       '  <div class="body">',
 
-      '    <section class="tab-panel" data-panel="regions">',
-      '      <div class="section-title">Bypass de región</div>',
+      '    <section class="tab-panel hidden" data-panel="regions">',
+      '      <div class="section-title">Acceso al portal · WebView2</div>',
+      '      <div class="muted small bx-only">La región de juego y el acceso al servicio se configuran en Better xCloud.</div>',
       '      <div class="field"><label>Servidor de bypass</label>',
       '        <select id="bypassSel">',
       '          <option value="off">Off · Desactivado</option>',
@@ -1065,10 +1197,10 @@
       '      <div class="field hidden" id="bypassIpWrap"><label>IP personalizada del bypass</label>',
       '        <input id="bypassIp" type="text" placeholder="143.244.47.65" spellcheck="false" autocomplete="off">',
       '      </div>',
-      '      <div class="field"><label>Región Azure preferida</label><select id="regionSel"></select></div>',
+      '      <div class="field native-only"><label>Región Azure preferida</label><select id="regionSel"></select></div>',
       '      <div class="field-row">',
-      '        <button class="btn" id="pingBtn">Medir Ping (Rust)</button>',
-      '        <button class="btn primary" id="regionSaveBtn">Guardar</button>',
+      '        <button class="btn" id="pingBtn">Medir latencia</button>',
+      '        <button class="btn native-only" id="fastBtn">Elegir la más rápida</button>',
       '      </div>',
       '      <div class="section-title">Latencia por región</div>',
       '      <div class="table-wrap"><table class="ping-table">',
@@ -1079,7 +1211,7 @@
       '      <div id="discoveredList" class="list"><div class="muted">Sin datos todavía.</div></div>',
       '    </section>',
 
-      '    <section class="tab-panel hidden" data-panel="stream">',
+      '    <section class="tab-panel" data-panel="stream">',
       '      <div class="section-title">Modo de portal</div>',
       '      <div class="field"><label>Motor de streaming</label>',
       '        <select id="modeSel">',
@@ -1087,9 +1219,20 @@
       '          <option value="classic_better_xcloud">xbox.com/play + Better xCloud</option>',
       '        </select>',
       '      </div>',
-      '      <div class="field"><label>Locale del portal</label>',
+      '      <div class="field"><label>Idioma del portal</label>',
       '        <input id="localeInput" type="text" placeholder="es-ES" spellcheck="false" autocomplete="off">',
       '      </div>',
+      '      <label class="check"><input type="checkbox" id="startFullscreen"> Iniciar en pantalla completa</label>',
+      '      <div class="section-title">Better xCloud</div>',
+      '      <div class="bx-card">',
+      '        <div class="bx-line"><span class="status-dot" id="bxDot"></span><span id="bxStatusText">Comprobando…</span></div>',
+      '        <div class="muted" id="engineNote"></div>',
+      '        <button class="btn primary wide bx-only" id="bxOpen">Ajustes de Better xCloud</button>',
+      '        <label class="check"><input type="checkbox" id="autoBx"> Actualizar Better xCloud automáticamente</label>',
+      '        <button class="btn wide" id="bxUpdateBtn">Descargar / Actualizar Better xCloud</button>',
+      '      </div>',
+      '      <div class="native-only">',
+      '      <div class="section-title">Vídeo · Cloud Gaming</div>',
       '      <div class="grid2">',
       '        <div class="field"><label>Resolución</label>',
       '          <select id="resSel">',
@@ -1108,12 +1251,11 @@
       '        </div>',
       '      </div>',
       '      <div class="field"><label>Bitrate máximo <span id="bitrateVal">0 kbps</span></label>',
-      '        <input id="bitrateRange" type="range" min="0" max="25000" step="500" value="0">',
-      '        <div class="muted small" id="bitrateHint">Máximo efectivo en modo play.xbox.com: 25.000 kbps · 0 = automático</div>',
+      '        <input id="bitrateRange" type="range" min="0" max="25000" step="1" value="0">',
+      '        <div class="muted small" id="bitrateHint">Máximo de The Box: 25.000 kbps · 0 = automático</div>',
       '      </div>',
       '      <div class="checks">',
       '        <label class="check"><input type="checkbox" id="ipv6Chk"> Preferir IPv6</label>',
-      '        <label class="check"><input type="checkbox" id="vibChk"> Vibración</label>',
       '      </div>',
       '      <div class="field"><label>Mouse &amp; teclado nativo</label>',
       '        <select id="mkbSel">',
@@ -1122,13 +1264,15 @@
       '          <option value="off">Desactivado</option>',
       '        </select>',
       '      </div>',
-      '      <div class="actions"><button class="btn primary wide" id="saveBtn">Guardar y Aplicar</button></div>',
+      '      </div>',
       '    </section>',
 
       '    <section class="tab-panel hidden" data-panel="remote">',
       '      <div class="actions"><button class="btn primary wide" id="scanBtn">Buscar mis consolas Xbox</button></div>',
       '      <div id="consolesList" class="list"><div class="muted">Pulsa buscar para detectar tus consolas.</div></div>',
-      '      <div class="section-title">Ajustes de Remote Play</div>',
+      '      <div class="muted bx-only">Better xCloud gestiona el vídeo en esta página. En el portal moderno se utiliza el perfil de The Box.</div>',
+      '      <div class="native-only">',
+      '      <div class="section-title">Vídeo · Remote Play</div>',
       '      <div class="field"><label>Resolución</label>',
       '        <select id="rpResSel">',
       '          <option value="auto">Auto</option>',
@@ -1138,10 +1282,16 @@
       '        </select>',
       '      </div>',
       '      <label class="check"><input type="checkbox" id="rpIpv6Chk"> Preferir IPv6 en Remote Play</label>',
-      '      <div class="actions"><button class="btn primary wide" id="rpSaveBtn">Guardar y Aplicar</button></div>',
+      '      <div class="field"><label>Perfil de códec</label><select id="rpCodec"><option value="">Igual que Cloud</option><option value="default">Predeterminado</option><option value="high">High (4d)</option><option value="low">Low (420)</option></select></div>',
+      '      <div class="field"><label>Bitrate máximo (kbps) · 0 = automático</label><input id="rpBitrate" type="number" min="0" max="25000" placeholder="Igual que Cloud"></div>',
+      '      </div>',
       '    </section>',
 
       '    <section class="tab-panel hidden" data-panel="perf">',
+      '      <div class="section-title">Mando y vídeo</div>',
+      '      <div class="muted small">LB/RB cambia de pestaña · Cruceta navega y ajusta · A selecciona · B cierra</div>',
+      '      <label class="check"><input type="checkbox" id="vibChk"> Vibración del puente XInput</label>',
+      '      <div class="bx-card"><span id="padInfo"></span><span id="decoderInfo"></span><button class="btn" id="diagBtn">Actualizar diagnóstico</button></div>',
       '      <div class="section-title">Memoria</div>',
       '      <div class="mem-grid">',
       '        <div class="mem"><span>Total</span><b id="memTotal">—</b></div>',
@@ -1163,20 +1313,14 @@
       '      </div>',
       '      <div class="checks">',
       '        <label class="check"><input type="checkbox" id="sleepChk"> Evitar suspensión</label>',
-      '        <label class="check"><input type="checkbox" id="teleChk"> Bloquear telemetría</label>',
+      '        <label class="check"><input type="checkbox" id="teleChk"> Bloquear telemetría en WebView2</label>',
       '        <label class="check"><input type="checkbox" id="lowLatChk"> Flags GPU baja latencia</label>',
-      '        <label class="check"><input type="checkbox" id="hudChk"> Stats HUD</label>',
+      '        <label class="check"><input type="checkbox" id="hudChk"> HUD de The Box</label>',
       '      </div>',
-      '      <div class="section-title">Better xCloud</div>',
-      '      <div class="bx-card">',
-      '        <div class="bx-line"><span class="status-dot" id="bxDot"></span><span id="bxStatusText">Comprobando…</span></div>',
-      '        <div class="muted small" id="bxPath"></div>',
-      '        <button class="btn primary wide" id="bxUpdateBtn">Descargar / Actualizar Better xCloud</button>',
-      '      </div>',
-      '      <div class="actions"><button class="btn primary wide" id="perfSaveBtn">Guardar y Aplicar</button></div>',
       '    </section>',
 
       '  </div>',
+      '  <div class="footer"><button class="btn" id="resetBtn">Restablecer</button><button class="btn primary" id="saveBtn">Guardar cambios</button></div>',
       '</div>',
 
       '<div class="hud hidden" id="hud">',
@@ -1229,21 +1373,23 @@
     var bitrate = getEl('bitrateRange');
     if (bitrate) {
       bitrate.addEventListener('input', function () {
-        var mode = val('modeSel', 'play_xbox') || 'play_xbox';
-        var value = clampBitrateKbps(bitrate.value, mode);
+        var value = clampBitrateKbps(bitrate.value);
         if (String(value) !== String(bitrate.value)) bitrate.value = String(value);
         setText('bitrateVal', value + ' kbps');
       });
     }
 
-    var modeSel = getEl('modeSel');
-    if (modeSel) {
-      modeSel.addEventListener('change', function () {
-        var range = getEl('bitrateRange');
-        var current = range ? parseInt(range.value, 10) || 0 : 0;
-        syncBitrateControl(modeSel.value || 'play_xbox', current, true);
-      });
-    }
+    getEl('fastBtn').addEventListener('click', function () {
+      if (bxActive()) return;
+      chooseFastest = ipc({ cmd: 'ping_regions' });
+      getEl('fastBtn').disabled = chooseFastest;
+    });
+    getEl('diagBtn').addEventListener('click', refreshDiagnostics);
+    getEl('bxOpen').addEventListener('click', openBetterSettings);
+    getEl('resetBtn').addEventListener('click', function () {
+      if (!window.confirm('¿Restablecer The Box? Tus preferencias de Better xCloud se conservarán.')) return;
+      applyDraft(clone(window.__THE_BOX_DEFAULTS__));
+    });
 
     var pingBtn = getEl('pingBtn');
     if (pingBtn) {
@@ -1253,11 +1399,7 @@
       });
     }
 
-    var saveIds = ['regionSaveBtn', 'saveBtn', 'rpSaveBtn', 'perfSaveBtn'];
-    for (var s = 0; s < saveIds.length; s++) {
-      var saveBtn = getEl(saveIds[s]);
-      if (saveBtn) saveBtn.addEventListener('click', saveAll);
-    }
+    getEl('saveBtn').addEventListener('click', saveAll);
 
     var scanBtn = getEl('scanBtn');
     if (scanBtn) scanBtn.addEventListener('click', searchConsoles);

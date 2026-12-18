@@ -2302,11 +2302,13 @@ dependencies = [
 
 [[package]]
 name = "the-box"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "dirs",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "tray-icon",
  "ureq",

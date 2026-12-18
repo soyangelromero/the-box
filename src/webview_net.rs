@@ -796,9 +796,12 @@ pub fn attach_webview2_hooks(
                     if next_ua != current_ua {
                         headers.SetHeader(w!("User-Agent"), &HSTRING::from(next_ua.as_str()))?;
                     }
-                } else if parsed_uri
-                    .as_ref()
-                    .is_some_and(|parsed| is_gssv_auth_request(parsed, &method))
+                // Classic login headers belong to BX (or the JS fallback).
+                // Do not overwrite a different choice or an explicit Off.
+                } else if !classic_mode
+                    && parsed_uri
+                        .as_ref()
+                        .is_some_and(|parsed| is_gssv_auth_request(parsed, &method))
                 {
                     if let Some(ip) = bypass_ip {
                         inject_forwarded_for(&request, &ip)?;

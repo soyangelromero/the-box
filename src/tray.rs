@@ -4,7 +4,7 @@
 //! executable has no external image dependency. Menu identifiers are mapped
 //! back to [`TrayAction`] values for the event loop.
 
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const ICON_SIZE: u32 = 32;
@@ -26,6 +26,10 @@ pub enum TrayAction {
     TrimMemory,
     /// Reload the current page.
     Reload,
+    /// Check for a stable release and install for the next launch.
+    UpdateApp,
+    /// Opt in to installing stable updates at startup.
+    ToggleUpdates,
     /// Exit the application.
     Quit,
 }
@@ -58,19 +62,25 @@ const MENU_ENTRIES: &[(&str, &str, TrayAction)] = &[
     ),
     ("trim-memory", "Liberar memoria", TrayAction::TrimMemory),
     ("reload", "Recargar", TrayAction::Reload),
+    (
+        "update-app",
+        "Actualizar The Box desde GitHub",
+        TrayAction::UpdateApp,
+    ),
     ("quit", "Salir", TrayAction::Quit),
 ];
 
 /// Owns the tray icon, its menu and the identifier-to-action mapping.
 pub struct AppTray {
     _tray: TrayIcon,
+    pub auto_updates: CheckMenuItem,
     _menu: Menu,
     entries: Vec<(MenuId, TrayAction)>,
 }
 
 impl AppTray {
     /// Creates the tray icon and its Spanish context menu.
-    pub fn new() -> Result<Self, String> {
+    pub fn new(auto_update: bool) -> Result<Self, String> {
         let icon = build_icon()?;
 
         let mut menu_items = Vec::with_capacity(MENU_ENTRIES.len());
@@ -85,6 +95,15 @@ impl AppTray {
         }
 
         let menu = Menu::new();
+        let auto_id = MenuId::new("auto-update-app");
+        let auto_updates = CheckMenuItem::with_id(
+            auto_id.clone(),
+            "Actualizar The Box al iniciar",
+            true,
+            auto_update,
+            None,
+        );
+        entries.push((auto_id, TrayAction::ToggleUpdates));
         let separator = PredefinedMenuItem::separator();
 
         for (index, item) in menu_items.iter().enumerate() {
@@ -94,6 +113,9 @@ impl AppTray {
                     .map_err(|error| format!("No se pudo crear el menú: {error}"))?;
             }
 
+            if index == MENU_ENTRIES.len() - 1 {
+                menu.append(&auto_updates).map_err(|e| e.to_string())?;
+            }
             menu.append(item)
                 .map_err(|error| format!("No se pudo crear el menú: {error}"))?;
         }
@@ -107,6 +129,7 @@ impl AppTray {
 
         Ok(Self {
             _tray: tray,
+            auto_updates,
             _menu: menu,
             entries,
         })

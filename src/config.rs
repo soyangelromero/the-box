@@ -113,6 +113,10 @@ pub struct AppConfig {
     pub stream_locale: String,
     /// Maximum video bitrate in kbps (0 means automatic).
     pub max_video_bitrate_kbps: u32,
+    /// Unset values inherit the original shared stream settings.
+    pub remote_play_max_video_bitrate_kbps: Option<u32>,
+    /// Independent Remote Play codec, or inherit the cloud profile.
+    pub remote_play_codec_profile: Option<CodecProfile>,
     /// Codec profile preference.
     pub codec_profile: CodecProfile,
     /// Prefer IPv6 for streaming.
@@ -133,6 +137,8 @@ pub struct AppConfig {
     pub process_priority: ProcessPriority,
     /// Automatically update the Better xCloud userscript.
     pub auto_update_bx: bool,
+    /// Start the window in borderless fullscreen.
+    pub start_fullscreen: bool,
     /// Apply low latency network flags.
     pub low_latency_flags: bool,
 }
@@ -149,6 +155,8 @@ impl Default for AppConfig {
             remote_play_resolution: StreamResolution::P1080,
             stream_locale: "default".to_string(),
             max_video_bitrate_kbps: 0,
+            remote_play_max_video_bitrate_kbps: None,
+            remote_play_codec_profile: None,
             codec_profile: CodecProfile::High,
             prefer_ipv6: false,
             remote_play_prefer_ipv6: false,
@@ -159,6 +167,7 @@ impl Default for AppConfig {
             prevent_sleep: true,
             process_priority: ProcessPriority::AboveNormal,
             auto_update_bx: true,
+            start_fullscreen: false,
             low_latency_flags: true,
         }
     }

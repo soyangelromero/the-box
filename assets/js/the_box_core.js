@@ -103,10 +103,22 @@
       streamWatchdogTimer = null;
       if (hasConnectedStreamPeer()) return;
       if (!streamActiveReported) return;
+      remoteSession = false;
       streamActiveReported = false;
       sendIpc({ cmd: 'stream_state_changed', active: false });
       emitStreamState(false);
     }, STREAM_WATCHDOG_MS);
+  }
+
+  var remoteSession = false;
+
+  function sessionConfig() {
+    var cfg = getCfg();
+    if (!remoteSession && !/\/(?:remoteplay|consoles\/launch)(?:\/|$)/i.test(location.pathname)) return cfg;
+    return Object.assign({}, cfg, {
+      max_video_bitrate_kbps: cfg.remote_play_max_video_bitrate_kbps ?? cfg.max_video_bitrate_kbps,
+      codec_profile: cfg.remote_play_codec_profile ?? cfg.codec_profile
+    });
   }
 
   function announceStreamActive(mode) {
@@ -121,6 +133,7 @@
   function announceStreamInactive() {
     clearStreamWatchdog();
     if (!streamActiveReported) return;
+    remoteSession = false;
     streamActiveReported = false;
     sendIpc({ cmd: 'stream_state_changed', active: false });
     emitStreamState(false);
@@ -635,6 +648,7 @@
 
     var resolution = isCloud ? cfg.stream_resolution : cfg.remote_play_resolution;
     var osName = osNameForResolution(resolution);
+    remoteSession = !isCloud;
     var mode = isCloud ? 'xcloud' : 'remote_play';
 
     var prepared;
@@ -1377,6 +1391,7 @@
           } catch (e) {
             /* non JSON body */
           }
+          remoteSession = !isCloud;
           var mode = isCloud ? 'xcloud' : 'remote_play';
           var xhr = this;
           var onPlayLoad = function () {
@@ -1615,7 +1630,7 @@
       pc.setLocalDescription = function (description) {
         if (bxActive()) return nativeSetLocal.apply(pc, arguments);
         try {
-          var cfg = getCfg();
+          var cfg = sessionConfig();
           var copy = cloneDescriptionWithPatchedSdp(description, cfg);
           if (copy) return nativeSetLocal.apply(pc, [copy]);
           if (typeof description === 'string') {
@@ -1630,7 +1645,7 @@
       pc.setRemoteDescription = function (description) {
         if (bxActive()) return nativeSetRemote.apply(pc, arguments);
         try {
-          var cfg = getCfg();
+          var cfg = sessionConfig();
           var copy = cloneDescriptionWithPatchedSdp(description, cfg);
           if (copy) return nativeSetRemote.apply(pc, [copy]);
           if (typeof description === 'string') {
@@ -1755,6 +1770,8 @@
           flows.push({
             active: isActive,
             bitrate: bitrate,
+            decoder: stat.decoderImplementation || '',
+            powerEfficient: typeof stat.powerEfficientDecoder === 'boolean' ? stat.powerEfficientDecoder : null,
             framesPerSecond: typeof stat.framesPerSecond === 'number' ? stat.framesPerSecond : 0,
             framesDecoded: typeof stat.framesDecoded === 'number' ? stat.framesDecoded : 0,
             framesDropped: typeof stat.framesDropped === 'number' ? stat.framesDropped : 0,
@@ -1786,6 +1803,8 @@
       if (metricsFlow) {
         if (activeFlow && activeFlow.bitrate !== null) out.bitrate_kbps = activeFlow.bitrate;
         else if (lastDataFlow) out.bitrate_kbps = lastDataFlow.bitrate;
+        out.decoder = metricsFlow.decoder;
+        out.power_efficient = metricsFlow.powerEfficient;
         out.fps = metricsFlow.framesPerSecond;
         out.frames_decoded = metricsFlow.framesDecoded;
         out.frames_dropped = metricsFlow.framesDropped;
@@ -2415,7 +2434,27 @@
       for (var idx = 0; idx < 4; idx++) syncSlotFromShm(idx);
     }
 
+    // Keep the portal connected but neutral while F9 consumes navigation.
+    var neutralPads = [];
     function theBoxGetGamepads() {
+      var pads = readPads();
+      if (!window.__THE_BOX_PANEL_OPEN__) return pads;
+      for (var i = 0; i < pads.length; i++) {
+        var pad = pads[i];
+        if (!pad) neutralPads[i] = null;
+        else if (!neutralPads[i] || neutralPads[i].id !== pad.id) {
+          neutralPads[i] = {
+            id: pad.id, index: pad.index, mapping: pad.mapping, connected: true,
+            timestamp: pad.timestamp, axes: Array(pad.axes.length).fill(0),
+            buttons: Array.from(pad.buttons, function () { return { pressed: false, touched: false, value: 0 }; })
+          };
+        }
+      }
+      neutralPads.length = pads.length;
+      return neutralPads;
+    }
+    window.__THE_BOX_READ_PADS__ = readPads;
+    function readPads() {
       var nativeList = readNativeGamepads();
 
       if (shmU32 && shmF32) {

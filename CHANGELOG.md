@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added separate Remote Play bitrate and codec overrides, a fastest-region picker, controller navigation, decoder diagnostics, fullscreen startup and a reset action.
+- Added verified GitHub updates through the Windows tray, with optional automatic checks and installation at startup.
+
+### Changed
+
+- F9 now adapts to the active streaming engine. The Box no longer writes Better xCloud preferences or clamps the native bitrate when switching portals.
+- Region changes wait for Save. The launcher hides during a stream and panel saves avoid reloading an active game.
+
 ## [0.1.4] - 2026-12-14
 
 ### Changed
