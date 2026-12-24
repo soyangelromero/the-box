@@ -1,4 +1,5 @@
 //! Native-only GitHub release updater. No web IPC can request installation.
+use crate::i18n::tr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -63,7 +64,11 @@ fn install(exe: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if backup.try_exists()? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "Ya existe una copia de esta versión",
+                tr(
+                    "Ya existe una copia de esta versión",
+                    "A backup of this version already exists",
+                    "Já existe um backup desta versão",
+                ),
             ));
         }
         fs::rename(exe, &backup)?;
@@ -105,7 +110,11 @@ pub fn download() -> Result<Option<Download>, String> {
         .iter()
         .find(|a| a.name == "the-box.exe")
         .and_then(|a| a.digest.as_deref())
-        .ok_or("GitHub no proporcionó el SHA-256 del ejecutable")?;
+        .ok_or(tr(
+            "GitHub no proporcionó el SHA-256 del ejecutable",
+            "GitHub did not provide the executable SHA-256 digest",
+            "O GitHub não forneceu o SHA-256 do executável",
+        ))?;
     let url = format!("{BASE}/v{version}/the-box.exe");
     let bytes = agent
         .get(&url)
@@ -118,7 +127,12 @@ pub fn download() -> Result<Option<Download>, String> {
         .read_to_vec()
         .map_err(|e| e.to_string())?;
     if !verified(&bytes, digest) {
-        return Err("El SHA-256 del ejecutable no coincide".into());
+        return Err(tr(
+            "El SHA-256 del ejecutable no coincide",
+            "Executable SHA-256 mismatch",
+            "O SHA-256 do executável não confere",
+        )
+        .into());
     }
     Ok(Some(Download { version, bytes }))
 }
@@ -127,7 +141,12 @@ pub fn download() -> Result<Option<Download>, String> {
 pub fn finish(download: Download) -> Result<Version, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     if exe.file_name().and_then(|s| s.to_str()) != Some("the-box.exe") {
-        return Err("Se requiere el nombre the-box.exe para actualizar".into());
+        return Err(tr(
+            "Se requiere el nombre the-box.exe para actualizar",
+            "The executable must be named the-box.exe to update",
+            "O executável precisa se chamar the-box.exe para atualizar",
+        )
+        .into());
     }
     install(&exe, &download.bytes).map_err(|e| e.to_string())?;
     Ok(download.version)

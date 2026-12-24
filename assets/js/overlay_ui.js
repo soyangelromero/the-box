@@ -5,8 +5,7 @@
  * Runs at document-start in the top frame only. Registers the Rust host
  * callback immediately (buffering events), then mounts into document.body.
  *
- * Zero dependencies. ES2020. No idle timers: the HUD interval only exists
- * while the HUD is visible.
+ * Zero dependencies. ES2020. Stats are sampled only during a stream.
  */
 (function () {
   'use strict';
@@ -22,11 +21,14 @@
   if (HOST !== 'play.xbox.com' && HOST !== 'www.xbox.com') return;
   if (window.__THE_BOX_OVERLAY_INSTALLED__) return;
   window.__THE_BOX_OVERLAY_INSTALLED__ = true;
+  var ui = window.__THE_BOX_I18N__;
+  var translate = ui.text;
 
   /* ------------------------------------------------------------------ *
    * Config defaults (mirrors the Rust AppConfig contract)               *
    * ------------------------------------------------------------------ */
   var DEFAULTS = {
+    ui_language: 'auto',
     portal_mode: 'play_xbox',
     site_locale: 'es-ES',
     bypass_country: 'off',
@@ -143,7 +145,6 @@
   var mounted = false;
   var host = null;
   var root = null;
-  var hudTimer = null;
   var buffer = [];
   var pendingToasts = [];
   var readySent = false;
@@ -151,6 +152,20 @@
   var panelDirty = false;
   var consoleSearchGen = 0;
   var consoleSearchPending = false;
+  var statsTimer = null;
+  var statsPending = false;
+  var lastStatsTick = 0;
+  var sessionGeneration = 0;
+  var latestStats = null;
+  var HISTORY_LIMIT = 120;
+  var history = [];
+  var historyStart = 0;
+  var historyNext = 0;
+  var historyRevision = 0;
+  var renderedHistoryRevision = -1;
+  var renderedHistoryLanguage = '';
+  var numberFormatter;
+  var numberLanguage;
 
   function sendReady() {
     if (readySent) return;
@@ -199,10 +214,22 @@
   }
 
   function setStreamActive(active) {
-    state.streamActive = !!active;
-    if (!mounted) return;
+    if (state.streamActive === active) return;
+    state.streamActive = active;
+    sessionGeneration++;
+    latestStats = null;
+    if (active) {
+      historyStart = performance.now();
+      historyNext = 0;
+      history.length = 0;
+      historyRevision++;
+    }
     var pill = getEl('pill');
-    if (pill) pill.classList.toggle('streaming', !!active);
+    if (pill) pill.classList.toggle('streaming', active);
+    scheduleStats(true);
+    if (state.hudVisible) renderHud();
+    if (performanceIsVisible() || (panelIsOpen() && activeTab === 'controller')) refreshDiagnostics();
+    renderHistory();
   }
 
   function handleHostEvent(ev) {
@@ -211,29 +238,12 @@
     switch (ev.type) {
       case 'state_sync': {
         var nextCfg = assign({}, DEFAULTS, ev.config || {});
-        // Capture the selected region before rebuilding options so a pending
-        // draft survives catalog updates.
-        var draftRegion = '';
-        if (panelDirty) {
-          var regionEl = getEl('regionSel');
-          draftRegion = regionEl ? regionEl.value : '';
-        }
         if (ev.catalog && typeof ev.catalog === 'object') {
           var catalogKey = JSON.stringify(ev.catalog);
           if (catalogKey !== lastCatalogKey) {
             lastCatalogKey = catalogKey;
             state.catalog = ev.catalog;
             regionSelectBuilt = false;
-            buildRegionOptions();
-            if (panelDirty && draftRegion) {
-              var rebuiltRegion = getEl('regionSel');
-              if (rebuiltRegion) {
-                ensureOption(rebuiltRegion, draftRegion);
-                rebuiltRegion.value = draftRegion;
-              }
-            }
-            renderPingTableBase();
-            if (state.lastPingResults) renderPing(state.lastPingResults);
           }
         }
         state.bypassIp = ev.bypass_ip || null;
@@ -243,43 +253,37 @@
         state.synced = true;
         state.cfg = nextCfg;
         syncRuntimeConfig(state.cfg, state.bypassIp);
-        if (panelDirty) {
-          // Keep unsaved edits in the controls; only refresh non-editable
-          // visual state from the host.
-          renderDiscovered();
-          renderMemory();
-          renderBx();
-        } else {
-          renderAll();
-        }
+        syncVisibleLanguage();
+        setHud(!!nextCfg.show_stats_hud, false);
+        if (panelIsOpen()) renderPanel();
         break;
       }
 
       case 'ping_results':
         state.lastPingResults = ev.results || [];
-        renderPing(state.lastPingResults);
+        if (panelIsOpen()) renderPing(state.lastPingResults);
         if (chooseFastest) {
           chooseFastest = false;
           getEl('fastBtn').disabled = false;
-          if (!bxActive() && !getEl('panel').classList.contains('hidden')) {
+          if (!bxActive() && panelIsOpen()) {
             var best = fastestRegion(state.lastPingResults, state.discovered);
             if (best) {
               setValue('regionSel', best.id);
               panelDirty = true;
-              toast('info', best.id + ' · ' + best.latency_ms + ' ms. Guarda para aplicar.');
-            } else toast('warn', 'No se encontraron regiones disponibles con latencia válida.');
+              toast('info', best.id + ' · ' + best.latency_ms + translate('apply'));
+            } else toast('warn', translate('noLatency'));
           }
         }
         break;
 
       case 'memory_stats':
         state.memory = ev.memory || null;
-        renderMemory();
+        if (panelIsOpen()) renderMemory();
         break;
 
       case 'bx_status':
         state.bxStatus = assign({}, state.bxStatus, ev.status || {});
-        renderBx();
+        if (panelIsOpen()) renderBx();
         break;
 
       case 'toggle_panel':
@@ -319,6 +323,10 @@
    * ------------------------------------------------------------------ */
   function getEl(id) {
     return root ? root.getElementById(id) : null;
+  }
+
+  function panelIsOpen() {
+    return !!padFrame;
   }
 
   function make(tag, className, text) {
@@ -364,6 +372,7 @@
       var matched = matchOptionValue(el, value);
       if (matched !== null) {
         el.value = matched;
+        updateRowDisplay(el);
         return;
       }
       ensureOption(el, value);
@@ -379,11 +388,14 @@
     } else {
       el.value = value === undefined || value === null ? '' : String(value);
     }
+    updateRowDisplay(el);
   }
 
   function setChecked(id, checked) {
     var el = getEl(id);
-    if (el) el.checked = !!checked;
+    if (!el) return;
+    el.checked = !!checked;
+    updateRowDisplay(el);
   }
 
   function clampBitrateKbps(value) {
@@ -398,18 +410,18 @@
     var active = bxActive();
     getEl('panel').classList.toggle('bx-active', active);
     setText('engineNote', active
-      ? 'Better xCloud gestiona la región de juego, el vídeo y los controles del stream.'
+      ? translate('bxOwner')
       : state.cfg.portal_mode === 'classic_better_xcloud'
-        ? 'Better xCloud no está activo en esta página. The Box gestiona el stream.'
-        : 'The Box gestiona el stream en el portal moderno.');
-    setText('regionsTab', active ? 'Red' : 'Regiones');
-    setText('streamTab', active ? 'General' : 'General y vídeo');
+        ? translate('fallback')
+        : translate('native'));
+    setText('regionsTab', translate('network'));
+    setText('streamTab', translate('general'));
   }
 
   function openBetterSettings() {
     var button = document.querySelector('.bx-header-settings-button');
     if (!bxActive() || !button || button.disabled) {
-      toast('warn', 'Abre los ajustes de Better xCloud desde la cabecera del portal al volver al inicio.');
+      toast('warn', translate('openHint'));
       return;
     }
     closePanel();
@@ -438,13 +450,13 @@
     var text;
     var dotClass = '';
     if (status.updating) {
-      text = 'Actualizando Better xCloud…';
+      text = translate('updating');
       dotClass = 'warn';
     } else if (status.installed) {
-      text = 'Instalado' + (status.version ? ' · v' + status.version : '');
+      text = translate('installed') + (status.version ? ' · v' + status.version : '');
       dotClass = 'ok';
     } else {
-      text = 'No instalado';
+      text = translate('missing');
     }
     if (status.last_error) {
       text += ' · ' + status.last_error;
@@ -465,17 +477,17 @@
     box.textContent = '';
     var list = Array.isArray(state.discovered) ? state.discovered : [];
     if (!list.length) {
-      box.appendChild(make('div', 'muted', 'Sin regiones descubiertas todavía. Inicia sesión o recarga para consultarlas.'));
+      box.appendChild(make('div', 'muted', translate('noRegions')));
       return;
     }
     for (var i = 0; i < list.length; i++) {
       (function (region) {
-        var name = region.name || 'Región';
+        var name = region.name || translate('region');
         var row = make('div', 'list-row');
         var main = make('div', 'list-main');
-        main.appendChild(make('div', 'list-title', name + (region.is_default ? ' · predeterminada' : '')));
+        main.appendChild(make('div', 'list-title', name + (region.is_default ? translate('defaultRegion') : '')));
         main.appendChild(make('div', 'list-sub', region.base_uri || ''));
-        var btn = make('button', 'mini', 'Usar');
+        var btn = make('button', 'mini', translate('use'));
         btn.addEventListener('click', function () {
           useRegion(name);
         });
@@ -555,7 +567,7 @@
         var nameCell = make('td', '', region[1]);
         var pingCell = make('td', 'ping-cell', '—');
         var actionCell = make('td', '');
-        var btn = make('button', 'mini', 'Usar');
+        var btn = make('button', 'mini', translate('use'));
         btn.addEventListener('click', function () {
           useRegion(region[0]);
         });
@@ -568,10 +580,35 @@
     }
   }
 
-  function renderAll() {
-    if (!mounted) return;
-    var cfg = state.cfg || {};
+  function renderPanel() {
+    var languageChanged = panelLanguage !== host.lang;
+    if (languageChanged) {
+      applyTranslations(panelBindings);
+      panelLanguage = host.lang;
+      regionSelectBuilt = false;
+      if (!consoleSearchPending) getEl('consolesList').textContent = translate('scanHint');
+    }
+    if (!regionSelectBuilt) {
+      var region = panelDirty ? getEl('regionSel').value : '';
+      buildRegionOptions();
+      if (region) setValue('regionSel', region);
+      renderPingTableBase();
+    }
+    if (!panelDirty) renderConfigControls();
+    refreshEngine();
+    if (bxActive() && activeTab === 'video') selectTab('stream');
+    renderPing(state.lastPingResults);
+    renderDiscovered();
+    renderMemory();
+    renderBx();
+    if (performanceIsVisible() || activeTab === 'controller') refreshDiagnostics();
+    renderHistory();
+    updateAllRowDisplays();
+    syncActiveItem(false);
+  }
 
+  function renderConfigControls() {
+    var cfg = state.cfg;
     setValue('bypassSel', cfg.bypass_country || 'off');
     var customWrap = getEl('bypassIpWrap');
     if (customWrap) customWrap.classList.toggle('hidden', (cfg.bypass_country || 'off') !== 'custom');
@@ -579,10 +616,10 @@
     setValue('regionSel', cfg.preferred_region || 'default');
 
     setValue('modeSel', cfg.portal_mode || 'play_xbox');
+    setValue('uiLang', cfg.ui_language || 'auto');
     setValue('localeInput', cfg.site_locale || 'es-ES');
     setValue('resSel', cfg.stream_resolution || 'auto');
     setValue('codecSel', cfg.codec_profile || 'default');
-    refreshEngine();
     setValue('bitrateRange', cfg.max_video_bitrate_kbps || 0);
     setText('bitrateVal', (cfg.max_video_bitrate_kbps || 0) + ' kbps');
     setValue('rpBitrate', cfg.remote_play_max_video_bitrate_kbps ?? '');
@@ -595,42 +632,32 @@
 
     setValue('rpResSel', cfg.remote_play_resolution || 'auto');
     setChecked('rpIpv6Chk', cfg.remote_play_prefer_ipv6);
+    setChecked('hudChk', state.hudVisible);
 
     setValue('prioSel', cfg.process_priority || 'normal');
     setChecked('sleepChk', cfg.prevent_sleep !== false);
     setChecked('teleChk', cfg.block_telemetry !== false);
     setChecked('lowLatChk', cfg.low_latency_flags !== false);
-
-    setHud(!!cfg.show_stats_hud, false);
-    renderDiscovered();
-    renderMemory();
-    renderBx();
   }
 
   function setText(id, text) {
     var el = getEl(id);
-    if (el) el.textContent = text;
+    if (el && el.textContent !== text) el.textContent = text;
   }
 
   /* ------------------------------------------------------------------ *
    * HUD                                                                 *
    * ------------------------------------------------------------------ */
   function setHud(visible, persist) {
-    state.hudVisible = !!visible;
-    if (visible) ensureMounted();
-    var hud = getEl('hud');
-    if (hud) hud.classList.toggle('hidden', !visible);
-    setChecked('hudChk', !!visible);
-
-    if (visible) {
-      if (!hudTimer) {
-        hudTick();
-        hudTimer = setInterval(hudTick, 1000);
-      }
-    } else if (hudTimer) {
-      clearInterval(hudTimer);
-      hudTimer = null;
+    if (visible && !mounted) ensureMounted();
+    if (state.hudVisible !== visible) {
+      state.hudVisible = visible;
+      var hud = getEl('hud');
+      if (hud) hud.classList.toggle('hidden', !visible);
+      scheduleStats(false);
+      if (visible) renderHud();
     }
+    if (persist || panelIsOpen()) setChecked('hudChk', visible);
 
     if (persist) {
       // Send only the persisted config with the HUD flag changed; never
@@ -642,39 +669,134 @@
     }
   }
 
-  function hudTick() {
-    var getStats = window.__THE_BOX_GET_STATS__;
-    if (typeof getStats !== 'function') {
-      setText('hudFps', '—');
-      setText('hudBitrate', '—');
-      setText('hudRtt', '—');
-      setText('hudLoss', '—');
-      setText('hudRes', '—');
-      return;
+  function scheduleStats(immediate) {
+    if (statsTimer !== null) clearTimeout(statsTimer);
+    statsTimer = null;
+    if (!state.streamActive) return;
+    if (immediate) {
+      lastStatsTick = performance.now();
+      sampleStats();
     }
+    var interval = state.hudVisible ? 1000 : 2500;
+    statsTimer = setTimeout(function tick() {
+      statsTimer = null;
+      lastStatsTick = performance.now();
+      sampleStats();
+      scheduleStats(false);
+    }, Math.max(0, Math.ceil(interval - (performance.now() - lastStatsTick))));
+  }
 
-    var pending;
+  async function sampleStats() {
+    if (statsPending || typeof window.__THE_BOX_GET_STATS__ !== 'function') return;
+    var generation = sessionGeneration;
+    var sampledAt = performance.now();
+    statsPending = true;
     try {
-      pending = getStats();
+      var stats = await window.__THE_BOX_GET_STATS__();
+      if (generation !== sessionGeneration) return;
+      latestStats = stats && stats.active ? stats : null;
+      if (latestStats) recordHistory(stats, sampledAt);
+      renderStats();
     } catch (e) {
+      if (generation === sessionGeneration) {
+        latestStats = null;
+        renderStats();
+      }
+    } finally {
+      statsPending = false;
+    }
+  }
+
+  function formatMetric(value, unit) {
+    if (!Number.isFinite(value)) return '—';
+    var lang = ui.language();
+    if (lang !== numberLanguage) {
+      numberLanguage = lang;
+      numberFormatter = new Intl.NumberFormat(lang, { maximumFractionDigits: 2 });
+    }
+    return numberFormatter.format(value) + unit;
+  }
+
+  function renderHud() {
+    var stats = latestStats;
+    setText('hudFps', stats && Number.isFinite(stats.fps) ? String(Math.round(stats.fps)) : '—');
+    setText('hudBitrate', stats && stats.bitrate_kbps ? stats.bitrate_kbps + ' kbps' : '—');
+    setText('hudRtt', formatMetric(stats?.rtt_ms, ' ms'));
+    setText('hudLoss', formatMetric(stats?.packets_lost, ''));
+    setText('hudRes', stats && stats.width && stats.height ? stats.width + '×' + stats.height : '—');
+  }
+
+  function performanceIsVisible() {
+    return panelIsOpen() && activeTab === 'perf';
+  }
+
+  function renderStats() {
+    if (state.hudVisible) renderHud();
+    if (!performanceIsVisible()) return;
+    var stats = latestStats;
+    if (!stats) {
+      setText('decoderInfo', translate('noVideo'));
       return;
     }
-    Promise.resolve(pending).then(
-      function (stats) {
-        if (!stats) return;
-        setText('hudFps', stats.active && typeof stats.fps === 'number' ? String(Math.round(stats.fps)) : '—');
-        setText('hudBitrate', stats.bitrate_kbps ? stats.bitrate_kbps + ' kbps' : '—');
-        setText('hudRtt', typeof stats.rtt_ms === 'number' ? stats.rtt_ms + ' ms' : '—');
-        setText('hudLoss', typeof stats.packets_lost === 'number' ? String(stats.packets_lost) : '—');
-        setText(
-          'hudRes',
-          stats.width && stats.height ? stats.width + '×' + stats.height : '—'
-        );
-      },
-      function () {
-        /* ignore stats errors */
-      }
-    );
+    var label = stats.decoder || translate('unknownDecoder');
+    if (typeof stats.power_efficient === 'boolean') label += stats.power_efficient ? translate('efficient') : translate('notEfficient');
+    setText('decoderInfo', translate('decoder') + label + (stats.codec ? ' · ' + stats.codec : ''));
+  }
+
+  function recordHistory(stats, sampledAt) {
+    var sample = [
+      Math.floor((sampledAt - historyStart) / 1000),
+      Number.isFinite(stats.rtt_ms) ? stats.rtt_ms : null,
+      Number.isFinite(stats.jitter_ms) ? stats.jitter_ms : null,
+      Number.isFinite(stats.loss_pct) ? stats.loss_pct : null
+    ];
+    history[historyNext] = sample;
+    historyNext = (historyNext + 1) % HISTORY_LIMIT;
+    historyRevision++;
+    if (!historyIsVisible()) return;
+    if (renderedHistoryRevision !== historyRevision - 1 || renderedHistoryLanguage !== panelLanguage) {
+      renderHistory();
+      return;
+    }
+    var body = getEl('historyBody');
+    body.prepend(historyRow(sample));
+    if (body.children.length > HISTORY_LIMIT) body.lastElementChild.remove();
+    renderedHistoryRevision = historyRevision;
+    updateHistoryLabel();
+  }
+
+  function historyIsVisible() {
+    return performanceIsVisible() && getEl('sessionHistory').open;
+  }
+
+  function updateHistoryLabel() {
+    var label = history.length ? (state.streamActive ? 'currentHistory' : 'lastHistory') :
+      (state.streamActive ? 'waitingHistory' : 'noHistory');
+    setText('historyStatus', translate(label));
+    getEl('historyTable').classList.toggle('hidden', !history.length);
+  }
+
+  function historyRow(sample) {
+    var row = document.createElement('tr');
+    var time = Math.floor(sample[0] / 60) + ':' + String(sample[0] % 60).padStart(2, '0');
+    row.appendChild(make('td', '', time));
+    row.appendChild(make('td', '', formatMetric(sample[1], '')));
+    row.appendChild(make('td', '', formatMetric(sample[2], '')));
+    row.appendChild(make('td', '', formatMetric(sample[3], '')));
+    return row;
+  }
+
+  function renderHistory() {
+    if (!historyIsVisible()) return;
+    updateHistoryLabel();
+    if (renderedHistoryRevision === historyRevision && renderedHistoryLanguage === panelLanguage) return;
+    var rows = document.createDocumentFragment();
+    for (var offset = 1; offset <= history.length; offset++) {
+      rows.appendChild(historyRow(history[(historyNext + HISTORY_LIMIT - offset) % HISTORY_LIMIT]));
+    }
+    getEl('historyBody').replaceChildren(rows);
+    renderedHistoryRevision = historyRevision;
+    renderedHistoryLanguage = panelLanguage;
   }
 
   /* ------------------------------------------------------------------ *
@@ -682,51 +804,59 @@
    * ------------------------------------------------------------------ */
   function readPads() {
     try {
-      return Array.from(window.__THE_BOX_READ_PADS__ ? window.__THE_BOX_READ_PADS__() : navigator.getGamepads())
-        .filter(function (pad) { return pad && pad.connected; });
-    } catch (e) { return []; }
+      return window.__THE_BOX_READ_PADS__ ? window.__THE_BOX_READ_PADS__() : navigator.getGamepads();
+    } catch (e) { return null; }
   }
 
-  async function refreshDiagnostics() {
+  function refreshDiagnostics() {
     var pads = readPads();
-    setText('padInfo', pads.length ? pads.map(function (p) {
-      return 'Mando ' + (p.index + 1) + (p.__theBoxBridge ? ' · XInput' : ' · WebView2');
-    }).join(' / ') : 'Sin mandos detectados');
-    setText('decoderInfo', 'Decodificador · sin datos de vídeo');
-    try {
-      var stats = await window.__THE_BOX_GET_STATS__();
-      if (!stats || !stats.active) return;
-      var label = stats.decoder || 'no informado';
-      if (typeof stats.power_efficient === 'boolean') label += stats.power_efficient ? ' · eficiente' : ' · sin eficiencia indicada';
-      setText('decoderInfo', 'Decodificador · ' + label + (stats.codec ? ' · ' + stats.codec : ''));
-    } catch (e) { /* Some sessions do not expose decoder details. */ }
+    var labels = [];
+    for (var i = 0; pads && i < pads.length; i++) {
+      var pad = pads[i];
+      if (pad && pad.connected) labels.push(translate('pad') + ((pad.index ?? i) + 1) + (pad.__theBoxBridge ? ' · XInput' : ' · WebView2'));
+    }
+    setText('padInfo', labels.length ? labels.join(' / ') : translate('noPads'));
+    renderStats();
   }
 
   var padFrame = 0;
   var lastButton = -1;
   var repeatAt = 0;
+  var padButtons = [1, 0, 4, 5, 12, 13, 14, 15];
+  var activeTab = 'stream';
+  var activeIndex = 0;
+
   function stopPadNavigation() {
     window.__THE_BOX_PANEL_OPEN__ = false;
     cancelAnimationFrame(padFrame);
     padFrame = 0;
     lastButton = -1;
-    var prev = root.querySelector('.pad-focus');
+    var prev = root && root.querySelector('.pad-focus');
     if (prev) prev.classList.remove('pad-focus');
   }
 
   function startPadNavigation() {
     if (padFrame) return;
     window.__THE_BOX_PANEL_OPEN__ = true;
+    var lastPollAt = -Infinity;
     function poll(now) {
       padFrame = requestAnimationFrame(poll);
+      // Menu controls can share a poll across adjacent display frames.
+      if (now >= lastPollAt && now - lastPollAt < 32) return;
+      lastPollAt = now;
       if (!document.hasFocus()) return;
       var key = -1;
       var pads = readPads();
-      for (var i = 0; i < pads.length && key === -1; i++) {
+      for (var i = 0; pads && i < pads.length && key === -1; i++) {
         var pad = pads[i];
-        key = [1, 0, 4, 5, 12, 13, 14, 15].find(function (k) {
-          return pad.buttons[k] && pad.buttons[k].pressed;
-        }) ?? -1;
+        if (!pad || !pad.connected) continue;
+        for (var j = 0; j < padButtons.length; j++) {
+          var button = padButtons[j];
+          if (pad.buttons[button]?.pressed) {
+            key = button;
+            break;
+          }
+        }
         if (key === -1 && Math.abs(pad.axes[1]) > 0.65) key = pad.axes[1] < 0 ? 12 : 13;
       }
       if (key === lastButton && (key < 12 || now < repeatAt)) return;
@@ -737,49 +867,379 @@
     padFrame = requestAnimationFrame(poll);
   }
 
-  function handlePad(key) {
-    if (key === 1) return closePanel();
+  var NAV_ITEM_SELECTOR = '.row,.mini,#sessionHistory > summary,.foot .btn';
+
+  function isItemVisible(item) {
+    if (!item || item.disabled) return false;
+    if (item.closest('.hidden')) return false;
+    if (item.closest('.native-only') && bxActive()) return false;
+    if (item.closest('.bx-only') && !bxActive()) return false;
+    return true;
+  }
+
+  function selectableItems() {
     var panel = getEl('panel');
-    var tabs = Array.from(panel.querySelectorAll('.tab'));
-    var prev = panel.querySelector('.pad-focus');
-    if (prev) prev.classList.remove('pad-focus');
-    var el = root.activeElement;
-    if (key === 4 || key === 5) {
-      var index = tabs.indexOf(panel.querySelector('.tab.active'));
-      el = tabs[(index + (key === 4 ? -1 : 1) + tabs.length) % tabs.length];
-      el.click();
-    } else {
-      var items = Array.from(panel.querySelectorAll('input,select,button')).filter(function (item) {
-        return !item.disabled && item.getClientRects().length;
-      });
-      if (!items.length) return;
-      var pos = items.indexOf(el);
-      if (pos < 0) el = panel.querySelector('.tab.active');
-      else if (key === 12 || key === 13) el = items[(pos + (key === 12 ? -1 : 1) + items.length) % items.length];
-      else if (key === 0 && el.tagName !== 'SELECT') return el.click();
-      else {
-        var delta = key === 14 ? -1 : 1;
-        if (el.tagName === 'SELECT') el.selectedIndex = (el.selectedIndex + delta + el.length) % el.length;
-        else if (el.type === 'range' || el.type === 'number') {
-          el.value = clampBitrateKbps(Number(el.value) + delta * 500);
-        } else if (el.type === 'checkbox') return el.click();
-        else return;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!panel) return [];
+    var section = panel.querySelector('.tab-panel[data-panel="' + activeTab + '"]');
+    var items = section
+      ? Array.from(section.querySelectorAll('.row, .mini, #sessionHistory > summary'))
+      : [];
+    var footButtons = panel.querySelectorAll('.foot .btn');
+    for (var i = 0; i < footButtons.length; i++) items.push(footButtons[i]);
+    return items.filter(isItemVisible);
+  }
+
+  function rowControl(row) {
+    return row ? row.querySelector('select,input,.row-btn') : null;
+  }
+
+  function currentItem() {
+    var items = selectableItems();
+    if (!items.length) return null;
+    if (activeIndex >= items.length) activeIndex = items.length - 1;
+    if (activeIndex < 0) activeIndex = 0;
+    return items[activeIndex];
+  }
+
+  function updateDescription(item) {
+    if (!item) {
+      setText('panelDesc', '');
+      return;
+    }
+    var owner = item.getAttribute && item.getAttribute('data-desc') ? item :
+      (item.closest ? item.closest('[data-desc]') : null);
+    var key = owner ? owner.getAttribute('data-desc') : '';
+    setText('panelDesc', key ? translate(key) : '');
+  }
+
+  function syncActiveItem(focus) {
+    var panel = getEl('panel');
+    if (!panel) return;
+    var previous = panel.querySelectorAll('.row.active,.mini.active,#sessionHistory > summary.active,.foot .btn.active');
+    for (var p = 0; p < previous.length; p++) previous[p].classList.remove('active');
+    var items = selectableItems();
+    if (!items.length) {
+      updateDescription(null);
+      return;
+    }
+    if (activeIndex >= items.length) activeIndex = items.length - 1;
+    if (activeIndex < 0) activeIndex = 0;
+    var item = items[activeIndex];
+    item.classList.add('active');
+    updateDescription(item);
+    if (focus) {
+      var target = item.classList.contains('row') ? rowControl(item) : item;
+      if (target && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch (e) { try { target.focus(); } catch (e2) { /* ignore */ } }
+      }
+      if (typeof item.scrollIntoView === 'function') {
+        try { item.scrollIntoView({ block: 'nearest' }); } catch (e3) { /* ignore */ }
       }
     }
-    el.classList.add('pad-focus');
-    el.focus({ preventScroll: true });
-    el.scrollIntoView({ block: 'nearest' });
+  }
+
+  function syncActiveFromElement(item) {
+    var items = selectableItems();
+    var index = items.indexOf(item);
+    if (index < 0) return;
+    activeIndex = index;
+    syncActiveItem(false);
+  }
+
+  function dispatchControlEvents(el) {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function consumeEvent(event, preventDefault) {
+    if (preventDefault && event.preventDefault) event.preventDefault();
+    if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+    else if (event.stopPropagation) event.stopPropagation();
+  }
+
+  function updateRowDisplay(el) {
+    if (!el || !el.closest) return;
+    var row = el.closest('.row');
+    if (!row) return;
+    if (el.tagName === 'SELECT') {
+      var out = row.querySelector('.val-text');
+      if (!out) return;
+      var text = el.options && el.selectedIndex >= 0
+        ? String(el.options[el.selectedIndex].textContent || '').trim()
+        : '';
+      if (out.textContent !== text) out.textContent = text;
+      out.title = text;
+    } else if (el.type === 'checkbox') {
+      var chkOut = row.querySelector('.val-text');
+      if (chkOut) setText(chkOut.id, translate(el.checked ? 'on' : 'off'));
+    } else if (el.type === 'range') {
+      var value = clampBitrateKbps(el.value);
+      var rangeOut = row.querySelector('.val-text');
+      if (rangeOut) rangeOut.textContent = value + ' kbps';
+      if (el.id === 'bitrateRange') setText('bitrateVal', value + ' kbps');
+    }
+  }
+
+  function updateAllRowDisplays() {
+    if (!root) return;
+    var controls = root.querySelectorAll('#panel select,#panel input');
+    for (var i = 0; i < controls.length; i++) updateRowDisplay(controls[i]);
+  }
+
+  function stepControl(el, dir) {
+    if (!el || !dir) return false;
+    if (el.tagName === 'SELECT') {
+      if (!el.options || !el.options.length) return false;
+      el.selectedIndex = (el.selectedIndex + dir + el.options.length) % el.options.length;
+      updateRowDisplay(el);
+      dispatchControlEvents(el);
+      return true;
+    }
+    if (el.type === 'checkbox') {
+      el.checked = !el.checked;
+      updateRowDisplay(el);
+      dispatchControlEvents(el);
+      return true;
+    }
+    if (el.type === 'range') {
+      el.value = String(clampBitrateKbps(Number(el.value) + dir * 500));
+      updateRowDisplay(el);
+      dispatchControlEvents(el);
+      return true;
+    }
+    if (el.type === 'number') {
+      var current = el.value === '' ? 0 : (parseInt(el.value, 10) || 0);
+      var next = Math.max(0, Math.min(MAX_BITRATE, current + dir * 500));
+      el.value = String(next);
+      updateRowDisplay(el);
+      dispatchControlEvents(el);
+      return true;
+    }
+    return false;
+  }
+
+  function activateItem(item) {
+    if (!item) return;
+    if (item.classList.contains('row')) {
+      var ctl = rowControl(item);
+      if (!ctl) return;
+      if (ctl.tagName === 'BUTTON') {
+        ctl.click();
+      } else if (ctl.type === 'checkbox' || ctl.tagName === 'SELECT' || ctl.type === 'range' || ctl.type === 'number') {
+        stepControl(ctl, 1);
+      } else if (typeof ctl.focus === 'function') {
+        ctl.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (typeof item.click === 'function') item.click();
+  }
+
+  function visibleTabs() {
+    var panel = getEl('panel');
+    if (!panel) return [];
+    var tabs = Array.from(panel.querySelectorAll('.tab'));
+    return tabs.filter(function (tab) {
+      if (tab.classList.contains('hidden')) return false;
+      if (tab.classList.contains('native-only') && bxActive()) return false;
+      if (tab.classList.contains('bx-only') && !bxActive()) return false;
+      return true;
+    });
+  }
+
+  function switchTabByDir(dir, focusMode) {
+    var tabs = visibleTabs();
+    if (!tabs.length) return;
+    var current = -1;
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute('data-tab') === activeTab) {
+        current = i;
+        break;
+      }
+    }
+    var base = current < 0 ? 0 : current;
+    var next = tabs[(base + dir + tabs.length) % tabs.length];
+    selectTab(next.getAttribute('data-tab'), focusMode === 'row');
+    if (focusMode === 'tab' && typeof next.focus === 'function') {
+      try { next.focus({ preventScroll: true }); } catch (e) { try { next.focus(); } catch (e2) { /* ignore */ } }
+    }
+  }
+
+  function handlePad(key) {
+    if (key === 1) return closePanel();
+    if (key === 4 || key === 5) {
+      switchTabByDir(key === 4 ? -1 : 1, 'row');
+      return;
+    }
+    var items = selectableItems();
+    if (!items.length) return;
+    if (key === 12 || key === 13) {
+      activeIndex = (activeIndex + (key === 12 ? -1 : 1) + items.length) % items.length;
+      syncActiveItem(true);
+      return;
+    }
+    if (key === 14 || key === 15) {
+      var item = currentItem();
+      if (item && item.classList.contains('row')) {
+        var control = rowControl(item);
+        if (control) stepControl(control, key === 14 ? -1 : 1);
+      }
+      return;
+    }
+    if (key === 0) activateItem(currentItem());
+  }
+
+  function focusTabElement(tab) {
+    if (!tab) return false;
+    if (typeof tab.focus === 'function') {
+      try { tab.focus({ preventScroll: true }); } catch (e) { try { tab.focus(); } catch (e2) { /* ignore */ } }
+    }
+    updateDescription(tab);
+    return true;
+  }
+
+  function activeTabElement() {
+    var tabs = visibleTabs();
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute('data-tab') === activeTab) return tabs[i];
+    }
+    return tabs[0] || null;
+  }
+
+  function isTextEntry(el) {
+    if (!el) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    return el.tagName === 'INPUT' && el.type === 'text';
+  }
+
+  function handlePanelKey(event) {
+    var panel = getEl('panel');
+    if (!panel || panel.classList.contains('hidden')) return false;
+    var key = event.key;
+    var activeInPanel = root && root.activeElement ? root.activeElement : null;
+    var pathTarget = event.composedPath && event.composedPath().length ? event.composedPath()[0] : event.target;
+    var eventTarget = pathTarget && pathTarget.nodeType === 1 && pathTarget !== host && panel.contains(pathTarget)
+      ? pathTarget
+      : null;
+    var target = eventTarget || activeInPanel || (pathTarget && pathTarget.nodeType === 1 ? pathTarget : null);
+    var tab = target && target.closest ? target.closest('.tab') : null;
+    var focusedItem = target && target.closest ? target.closest(NAV_ITEM_SELECTOR) : null;
+    if (focusedItem && !panel.contains(focusedItem)) focusedItem = null;
+
+    if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      var dir = key === 'ArrowRight' ? 1 : -1;
+      if (tab) {
+        switchTabByDir(dir, 'tab');
+        consumeEvent(event, true);
+        return true;
+      }
+      if (isTextEntry(target)) {
+        consumeEvent(event, false);
+        return true;
+      }
+      var item = focusedItem || currentItem();
+      if (item && item.classList.contains('row')) {
+        var control = rowControl(item);
+        if (control && stepControl(control, dir)) {
+          consumeEvent(event, true);
+          return true;
+        }
+      }
+      consumeEvent(event, true);
+      return true;
+    }
+
+    if (key === 'ArrowUp' || key === 'ArrowDown') {
+      var delta = key === 'ArrowDown' ? 1 : -1;
+      if (tab) {
+        if (delta > 0) {
+          var focusedTab = tab.getAttribute('data-tab');
+          if (focusedTab) selectTab(focusedTab, true);
+          else {
+            activeIndex = 0;
+            syncActiveItem(true);
+          }
+        }
+        consumeEvent(event, true);
+        return true;
+      }
+      var items = selectableItems();
+      if (!items.length) {
+        consumeEvent(event, true);
+        return true;
+      }
+      var index = activeIndex;
+      if (focusedItem) {
+        var found = items.indexOf(focusedItem);
+        if (found >= 0) index = found;
+      }
+      index = Math.max(0, Math.min(items.length - 1, index));
+      if (delta < 0 && index === 0 && focusTabElement(activeTabElement())) {
+        consumeEvent(event, true);
+        return true;
+      }
+      activeIndex = (index + delta + items.length) % items.length;
+      syncActiveItem(true);
+      consumeEvent(event, true);
+      return true;
+    }
+
+    if (key === 'Home' || key === 'End') {
+      if (tab) {
+        var tabs = visibleTabs();
+        if (tabs.length) {
+          var dest = key === 'Home' ? tabs[0] : tabs[tabs.length - 1];
+          selectTab(dest.getAttribute('data-tab'), false);
+          focusTabElement(dest);
+        }
+        consumeEvent(event, true);
+        return true;
+      }
+      if (isTextEntry(target)) {
+        consumeEvent(event, false);
+        return true;
+      }
+      var all = selectableItems();
+      if (!all.length) {
+        consumeEvent(event, true);
+        return true;
+      }
+      activeIndex = key === 'Home' ? 0 : all.length - 1;
+      syncActiveItem(true);
+      consumeEvent(event, true);
+      return true;
+    }
+
+    if (key === 'Enter') {
+      if (tab) {
+        var tabName = tab.getAttribute('data-tab');
+        if (tabName) selectTab(tabName, false);
+        consumeEvent(event, true);
+        return true;
+      }
+      var activeItem = focusedItem || currentItem();
+      if (activeItem) {
+        activateItem(activeItem);
+        consumeEvent(event, true);
+        return true;
+      }
+      // Other controls inside the panel (for example the close button)
+      // keep their native activation while the event stays in the menu.
+      consumeEvent(event, false);
+      return true;
+    }
+    return false;
   }
 
   function openPanel() {
     ensureMounted();
     var panel = getEl('panel');
     if (!panel) return;
-    refreshEngine();
     panel.classList.remove('hidden');
     startPadNavigation();
+    renderPanel();
+    setChecked('hudChk', state.hudVisible);
+    syncActiveItem(true);
     if (!state.synced) ipc({ cmd: 'get_state' });
   }
 
@@ -787,9 +1247,12 @@
     if (!mounted) return;
     stopPadNavigation();
     chooseFastest = false;
-    getEl('fastBtn').disabled = false;
+    var fast = getEl('fastBtn');
+    if (fast) fast.disabled = false;
     var panel = getEl('panel');
     if (panel) panel.classList.add('hidden');
+    var active = root && root.activeElement;
+    if (active && typeof active.blur === 'function') active.blur();
   }
 
   function togglePanel() {
@@ -800,23 +1263,34 @@
     else closePanel();
   }
 
-  function selectTab(name) {
+  function selectTab(name, focusRow) {
     if (!root) return;
+    if (bxActive() && name === 'video') name = 'stream';
+    activeTab = name;
+    activeIndex = 0;
     var tabs = root.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
-      tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === name);
+      var selected = tabs[i].getAttribute('data-tab') === name;
+      tabs[i].classList.toggle('active', selected);
+      tabs[i].setAttribute('aria-selected', selected ? 'true' : 'false');
+      tabs[i].tabIndex = selected ? 0 : -1;
     }
     var panels = root.querySelectorAll('.tab-panel');
     for (var j = 0; j < panels.length; j++) {
       panels[j].classList.toggle('hidden', panels[j].getAttribute('data-panel') !== name);
     }
+    var body = root.querySelector('.body');
+    if (body) body.scrollTop = 0;
 
     if (name === 'regions') renderDiscovered();
+    if (name === 'controller') refreshDiagnostics();
     if (name === 'perf') {
       refreshDiagnostics();
       renderMemory();
       renderBx();
+      renderHistory();
     }
+    syncActiveItem(!!focusRow);
   }
 
   /* ------------------------------------------------------------------ *
@@ -840,6 +1314,7 @@
 
     var mode = val('modeSel', 'play_xbox') || 'play_xbox';
     cfg.portal_mode = mode;
+    cfg.ui_language = val('uiLang', 'auto');
     cfg.site_locale = String(val('localeInput', 'es-ES') || '').trim() || 'es-ES';
     if (!bxActive()) {
       cfg.stream_resolution = val('resSel', 'auto') || 'auto';
@@ -867,16 +1342,21 @@
 
   function applyDraft(cfg) {
     if (state.streamActive && cfg.portal_mode !== state.cfg.portal_mode) {
-      toast('warn', 'Termina la partida antes de cambiar de portal.');
+      toast('warn', translate('endPortal'));
       return;
     }
     if (state.streamActive && cfg.site_locale !== state.cfg.site_locale) {
-      toast('warn', 'Termina la partida antes de cambiar el idioma del portal.');
+      toast('warn', translate('endLocale'));
       return;
     }
-    if (ipc({ cmd: 'update_config', config: cfg, reload: !state.streamActive })) {
+    var videoChanged = ['stream_resolution', 'codec_profile', 'max_video_bitrate_kbps',
+      'remote_play_resolution', 'remote_play_codec_profile', 'remote_play_max_video_bitrate_kbps']
+      .some(function (key) { return cfg[key] !== state.cfg[key]; });
+    var languageOnly = cfg.ui_language !== state.cfg.ui_language &&
+      Object.keys(cfg).every(function (key) { return key === 'ui_language' || cfg[key] === state.cfg[key]; });
+    if (ipc({ cmd: 'update_config', config: cfg, reload: !state.streamActive && !languageOnly })) {
       panelDirty = false;
-      if (state.streamActive) toast('info', 'Los cambios de vídeo se aplicarán en la siguiente sesión.');
+      if (state.streamActive && videoChanged) toast('info', translate('nextSession'));
     }
   }
 
@@ -893,9 +1373,10 @@
       if (matched !== null) resolved = matched;
       ensureOption(select, resolved);
       select.value = resolved;
+      updateRowDisplay(select);
     }
     panelDirty = true;
-    toast('info', 'Región seleccionada. Guarda para aplicar.');
+    toast('info', translate('regionDraft'));
   }
 
   /* ------------------------------------------------------------------ *
@@ -903,13 +1384,13 @@
    * ------------------------------------------------------------------ */
   function consoleStatus(status) {
     var s = String(status || '').toLowerCase();
-    if (!s) return { text: 'Desconocida', cls: '' };
+    if (!s) return { text: translate('unknown'), cls: '' };
     if (s.indexOf('online') >= 0 || s.indexOf('connected') >= 0 || s.indexOf('active') >= 0 || s === 'on') {
-      return { text: 'En línea', cls: 'ok' };
+      return { text: translate('online'), cls: 'ok' };
     }
-    if (s.indexOf('standby') >= 0) return { text: 'Standby', cls: 'warn' };
+    if (s.indexOf('standby') >= 0) return { text: translate('standby'), cls: 'warn' };
     if (s.indexOf('off') >= 0 || s.indexOf('sleep') >= 0 || s.indexOf('disconnect') >= 0) {
-      return { text: 'Apagada', cls: 'err' };
+      return { text: translate('offline'), cls: 'err' };
     }
     return { text: String(status), cls: '' };
   }
@@ -935,12 +1416,12 @@
     };
 
     list.textContent = '';
-    list.appendChild(make('div', 'muted', 'Buscando consolas…'));
+    list.appendChild(make('div', 'muted', translate('search')));
 
     var api = window.__THE_BOX_REMOTE_PLAY__;
     if (!api || typeof api.listConsoles !== 'function') {
       list.textContent = '';
-      list.appendChild(make('div', 'error', 'El motor Remote Play no está disponible en esta página.'));
+      list.appendChild(make('div', 'error', translate('noRemote')));
       finish();
       return;
     }
@@ -950,7 +1431,7 @@
       pending = api.listConsoles();
     } catch (e) {
       list.textContent = '';
-      list.appendChild(make('div', 'error', 'Error: ' + String((e && e.message) || e)));
+      list.appendChild(make('div', 'error', translate('error') + String((e && e.message) || e)));
       finish();
       return;
     }
@@ -961,12 +1442,12 @@
           if (gen !== consoleSearchGen) return;
           list.textContent = '';
           if (!res || !res.ok) {
-            list.appendChild(make('div', 'error', (res && res.error) || 'No se pudieron obtener las consolas.'));
+            list.appendChild(make('div', 'error', (res && res.error) || translate('noConsoles')));
             return;
           }
           var consoles = Array.isArray(res.consoles) ? res.consoles : [];
           if (!consoles.length) {
-            list.appendChild(make('div', 'muted', 'No se encontraron consolas vinculadas.'));
+            list.appendChild(make('div', 'muted', translate('noLinked')));
             return;
           }
           for (var i = 0; i < consoles.length; i++) {
@@ -977,13 +1458,13 @@
               main.appendChild(make('div', 'list-title', consoleInfo.name || 'Xbox'));
               var sub = make('div', 'list-sub');
               sub.textContent =
-                (consoleInfo.console_type ? consoleInfo.console_type : 'Consola') +
+                (consoleInfo.console_type ? consoleInfo.console_type : translate('console')) +
                 (consoleInfo.region ? ' · ' + consoleInfo.region : '');
               main.appendChild(sub);
 
               var side = make('div', 'list-side');
               var pill = make('span', 'status-pill' + (status.cls ? ' ' + status.cls : ''), status.text);
-              var btn = make('button', 'mini', 'Conectar');
+              var btn = make('button', 'mini', translate('connect'));
               btn.addEventListener('click', function () {
                 if (api && typeof api.launchConsole === 'function') {
                   api.launchConsole(consoleInfo.server_id);
@@ -1001,7 +1482,7 @@
         function (err) {
           if (gen !== consoleSearchGen) return;
           list.textContent = '';
-          list.appendChild(make('div', 'error', 'Error: ' + String((err && err.message) || err)));
+          list.appendChild(make('div', 'error', translate('error') + String((err && err.message) || err)));
         }
       )
       .then(finish, finish);
@@ -1011,41 +1492,67 @@
    * Hotkeys                                                             *
    * ------------------------------------------------------------------ */
   function onKeydown(event) {
-    if (!event || event.repeat) return;
+    if (!event) return;
     var key = event.key;
     var lower = typeof key === 'string' ? key.toLowerCase() : '';
+    var panel = getEl('panel');
+    var panelOpen = !!(panel && !panel.classList.contains('hidden'));
+
+    if (event.repeat) {
+      if (panelOpen) {
+        var repeatPrevent = key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' ||
+          key === 'ArrowDown' || key === 'Home' || key === 'End' || key === 'Enter' ||
+          key === 'Escape' || key === 'Esc';
+        consumeEvent(event, repeatPrevent);
+      }
+      return;
+    }
 
     if (key === 'F9' || (event.ctrlKey && event.shiftKey && lower === 'x')) {
-      event.preventDefault();
+      consumeEvent(event, true);
       togglePanel();
       return;
     }
     if (key === 'F11') {
-      event.preventDefault();
+      consumeEvent(event, true);
       ipc({ cmd: 'toggle_fullscreen' });
       return;
     }
     if (event.ctrlKey && event.shiftKey && lower === 's') {
-      event.preventDefault();
+      consumeEvent(event, true);
       setHud(!state.hudVisible, true);
       return;
     }
     if (event.ctrlKey && event.shiftKey && lower === 'r') {
-      event.preventDefault();
+      consumeEvent(event, true);
       openPanel();
       selectTab('remote');
       return;
     }
     if (key === 'Escape' || key === 'Esc') {
-      var panel = getEl('panel');
-      if (panel && !panel.classList.contains('hidden')) {
-        event.preventDefault();
+      if (panelOpen) {
+        consumeEvent(event, true);
         closePanel();
       }
+      return;
+    }
+    if (panelOpen) {
+      if (handlePanelKey(event)) return;
+      // The modal menu owns keyboard input while open, but unrelated keys
+      // (typing in a field, Tab) keep their native behavior.
+      consumeEvent(event, false);
     }
   }
 
+  function onKeyUpOrPress(event) {
+    if (!event) return;
+    var panel = getEl('panel');
+    if (panel && !panel.classList.contains('hidden')) consumeEvent(event, false);
+  }
+
   window.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('keyup', onKeyUpOrPress, true);
+  window.addEventListener('keypress', onKeyUpOrPress, true);
 
   window.addEventListener('the-box:toggle-panel', function () {
     togglePanel();
@@ -1054,6 +1561,14 @@
   window.addEventListener('the-box:stream-state', function (event) {
     var active = !!(event && event.detail && event.detail.active);
     setStreamActive(active);
+  });
+
+  window.addEventListener('the-box:recovery', function (event) {
+    switch (event.detail?.state) {
+      case 'retrying': toast('warn', translate('recoveryRetrying')); break;
+      case 'restored': toast('info', translate('recoveryRestored')); break;
+      case 'expired': toast('error', translate('recoveryExpired')); break;
+    }
   });
 
   document.addEventListener(
@@ -1073,83 +1588,118 @@
     var style = document.createElement('style');
     style.textContent = [
       '.hidden{display:none!important}',
-      '.wrap{position:fixed;inset:0;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.35;color:#e7eaf0;-webkit-font-smoothing:antialiased}',
+      '.wrap{position:fixed;inset:0;pointer-events:none;font-family:"Segoe UI",Bahnschrift,system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.35;color:#ededed;-webkit-font-smoothing:antialiased}',
       '.wrap *{box-sizing:border-box}',
       '.pill{position:fixed;bottom:16px;right:16px;pointer-events:auto;cursor:pointer;background:rgba(15,17,21,.94);border:1px solid #107c10;border-radius:999px;padding:7px 14px;font-size:12px;font-weight:600;letter-spacing:.3px;color:#e7eaf0;opacity:.92;transition:opacity .15s ease,transform .15s ease;user-select:none;box-shadow:0 4px 18px rgba(0,0,0,.55);display:flex;align-items:center;gap:7px}',
       '.pill:hover{opacity:1;transform:translateY(-1px);border-color:#2bd82b}',
       '.pill-dot{width:8px;height:8px;border-radius:50%;background:#2bd82b;box-shadow:0 0 8px #2bd82b;display:inline-block}',
       '.pill.streaming,.bx-active .native-only,.bx-active .ping-table tr>:last-child,.bx-active #discoveredList .mini,.panel:not(.bx-active) .bx-only{display:none!important}',
-      '.panel :focus-visible,.panel .pad-focus{outline:2px solid #63dc75;outline-offset:2px}',
-      '.footer{display:flex;gap:8px;padding:10px 12px;border-top:1px solid #262c38}',
-      '.footer .primary{flex:1}',
-      '.panel{position:fixed;bottom:58px;right:16px;width:440px;max-width:calc(100vw - 32px);max-height:calc(100vh - 76px);display:flex;flex-direction:column;background:#0f1115;border:1px solid #262c38;border-radius:12px;pointer-events:auto;box-shadow:0 16px 48px rgba(0,0,0,.72);overflow:hidden}',
-      '.head{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#141821;border-bottom:1px solid #232a36}',
-      '.brand{display:flex;align-items:center;gap:7px;font-weight:600;font-size:13px}',
-      '.logo{color:#2bd82b;font-size:10px}',
-      '.hint{font-size:10px;color:#7d8797;border:1px solid #2a3140;border-radius:4px;padding:1px 5px;font-weight:500}',
-      '.icon{background:transparent;border:0;color:#8b95a4;cursor:pointer;font-size:14px;line-height:1;padding:4px 6px;border-radius:6px}',
-      '.icon:hover{background:#232a36;color:#fff}',
-      '.tabs{display:flex;gap:2px;padding:6px;background:#12161d;border-bottom:1px solid #232a36}',
-      '.tab{flex:1;background:transparent;border:0;color:#8b95a4;padding:7px 4px;border-radius:7px;cursor:pointer;font-size:11.5px;font-weight:500}',
-      '.tab:hover{background:#1a2029;color:#dfe4ec}',
-      '.tab.active{background:#107c10;color:#fff}',
-      '.body{padding:12px;overflow-y:auto;flex:1;min-height:0}',
+      '.panel{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(728px,calc(100vw - 24px));max-height:calc(100vh - 24px);display:flex;flex-direction:column;background:#252527;color:#ededed;pointer-events:auto;overflow:hidden;box-shadow:0 0 0 100vmax rgba(0,0,0,.58);font-family:"Segoe UI",Bahnschrift,sans-serif;font-size:15px;line-height:1.35}',
+      '.head{position:relative;flex:0 0 auto;padding:clamp(16px,4vh,27px) clamp(14px,5vw,38px) 0}',
+      '.eyebrow{color:#b6b6ba;font-size:11px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;line-height:1.2}',
+      '.title{margin:3px 0 12px;font:600 clamp(28px,4.6vh,36px)/1.1 Bahnschrift,"Segoe UI",sans-serif;color:#fff;letter-spacing:-.01em}',
+      '.close{position:absolute;top:clamp(10px,2.5vh,18px);right:clamp(10px,3vw,22px);background:transparent;border:0;color:#b6b6ba;cursor:pointer;font-size:16px;line-height:1;padding:6px 8px}',
+      '.close:hover{color:#fff}',
+      '.tabs{display:flex;gap:clamp(4px,2vw,18px);padding:0 clamp(14px,5vw,38px);border-bottom:1px solid #555558;flex:0 0 auto;overflow-x:auto;scrollbar-width:none}',
+      '.tabs::-webkit-scrollbar{display:none}',
+      '.tab{position:relative;flex:0 0 auto;background:transparent;border:0;padding:8px clamp(5px,1.4vw,12px);color:#bdbdc0;font:inherit;font-size:15px;cursor:pointer;white-space:nowrap}',
+      '.tab:hover{color:#fff}',
+      '.tab.active{color:#fff;box-shadow:inset 0 -2px #eee;font-weight:600}',
+      '.body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:12px clamp(14px,5vw,38px) 4px;scrollbar-width:thin;scrollbar-color:#555558 transparent}',
       '.body::-webkit-scrollbar{width:8px}',
-      '.body::-webkit-scrollbar-thumb{background:#2a3140;border-radius:4px}',
-      '.section-title{font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;color:#6f7a8a;margin:4px 0 8px;font-weight:600}',
-      '.section-title:not(:first-child){margin-top:16px}',
-      '.field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}',
-      '.field>label{font-size:11.5px;color:#a9b3c1;display:flex;justify-content:space-between}',
-      'select,input[type=text]{background:#181c24;border:1px solid #2a3140;border-radius:7px;color:#e7eaf0;padding:7px 9px;font-size:12px;outline:none;width:100%}',
-      'select:focus,input[type=text]:focus{border-color:#107c10}',
-      'input[type=range]{width:100%;accent-color:#107c10}',
-      '.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
-      '.checks{display:flex;flex-wrap:wrap;gap:8px 14px;margin:6px 0 12px}',
-      '.check{display:flex;align-items:center;gap:6px;font-size:12px;color:#c7cfda;cursor:pointer}',
-      '.check input{accent-color:#107c10}',
-      '.btn{background:#1d2430;border:1px solid #2a3140;color:#dfe4ec;border-radius:7px;padding:7px 11px;font-size:12px;cursor:pointer}',
-      '.btn:hover{background:#252e3c}',
-      '.btn.primary{background:#107c10;border-color:#107c10;color:#fff}',
-      '.btn.primary:hover{background:#0e6b0e}',
-      '.btn:disabled{opacity:.55;cursor:default}',
-      '.btn.wide{width:100%}',
-      '.field-row{display:flex;gap:8px;margin-bottom:10px}',
-      '.field-row .btn{flex:1}',
-      '.actions{margin:14px 0 4px}',
-      '.table-wrap{max-height:240px;overflow:auto;border:1px solid #232a36;border-radius:8px}',
-      '.ping-table{width:100%;border-collapse:collapse;font-size:11.5px}',
-      '.ping-table th{position:sticky;top:0;background:#141821;color:#7d8797;font-weight:600;text-align:left;padding:6px 8px;font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}',
-      '.ping-table td{padding:5px 8px;border-top:1px solid #1c222d}',
-      '.ping-table tr:hover td{background:#161b23}',
-      '.ping-cell{font-variant-numeric:tabular-nums;font-weight:600}',
-      '.ping-cell.good{color:#2bd82b}',
-      '.ping-cell.mid{color:#e0b341}',
-      '.ping-cell.bad{color:#e5534b}',
-      '.mini{background:#232a36;border:1px solid #2f3846;color:#cfd6e0;border-radius:5px;font-size:10.5px;padding:3px 8px;cursor:pointer}',
-      '.mini:hover{background:#2c3543}',
-      '.list{display:flex;flex-direction:column;gap:6px}',
-      '.list-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#141821;border:1px solid #232a36;border-radius:8px;padding:7px 9px}',
-      '.list-main{min-width:0;flex:1}',
-      '.list-title{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-      '.list-sub{font-size:10px;color:#6f7a8a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-      '.list-side{display:flex;align-items:center;gap:6px;flex:0 0 auto}',
-      '.status-pill{font-size:9.5px;font-weight:600;padding:2px 7px;border-radius:999px;background:#232a36;color:#a9b3c1;white-space:nowrap}',
-      '.status-pill.ok{background:rgba(43,216,43,.14);color:#2bd82b}',
-      '.status-pill.warn{background:rgba(224,179,65,.14);color:#e0b341}',
-      '.status-pill.err{background:rgba(229,83,75,.14);color:#e5534b}',
-      '.muted{color:#7d8797;font-size:11.5px}',
-      '.error{color:#e5534b;font-size:11.5px}',
-      '.mem-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px}',
-      '.mem{background:#141821;border:1px solid #232a36;border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:2px}',
-      '.mem span{font-size:10px;color:#6f7a8a;text-transform:uppercase;letter-spacing:.4px}',
-      '.mem b{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}',
-      '.bx-card{background:#141821;border:1px solid #232a36;border-radius:9px;padding:10px;display:flex;flex-direction:column;gap:8px}',
-      '.bx-line{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600}',
+      '.body::-webkit-scrollbar-thumb{background:#4a4a4e;border-radius:4px}',
+      '.options{list-style:none;padding:0;margin:3px 0 0;counter-reset:row}',
+      '.group-head{list-style:none;margin:14px 0 0;padding:0 10px 5px;color:#b6b6ba;font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase}',
+      '.options>.group-head:first-child{margin-top:0}',
+      '.group-head.outside{margin:14px 0 2px}',
+      '.row{display:grid;grid-template-columns:2ch minmax(0,1fr) clamp(108px,28vw,190px);align-items:center;gap:clamp(6px,1.6vw,14px);min-height:40px;padding:5px 10px;border-bottom:1px solid #424245;counter-increment:row}',
+      '.row::before{content:counter(row,decimal-leading-zero);font-size:11px;color:#b2b2b7;font-variant-numeric:tabular-nums}',
+      '.row:hover:not(.active){background:#2b2b2e}',
+      '.row.active{background:#f2f2f2;color:#161617;border-color:transparent}',
+      '.row.active::before,.row.active .arrow,.row.active .row-btn{color:#49494c}',
+      '.row-label{font-size:15px;min-width:0;color:inherit;line-height:1.25}',
+      '.row-value{display:grid;grid-template-columns:13px minmax(0,1fr) 13px;align-items:center;gap:3px;text-align:center;font-weight:600;min-width:0}',
+      '.row-value.text{grid-template-columns:minmax(0,1fr)}',
+      '.row-value.action{grid-template-columns:minmax(0,1fr)}',
+      '.arrow{background:transparent;border:0;padding:0;color:#bdbdc0;font:inherit;font-size:21px;line-height:1;cursor:pointer;user-select:none}',
+      '.arrow:hover{color:#fff}',
+      '.row.active .arrow:hover{color:#161617}',
+      '.val-wrap{position:relative;display:block;min-width:0;min-height:21px}',
+      '.val-text{display:block;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}',
+      '.row-native{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0}',
+      '.row-range{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:ew-resize;margin:0}',
+      '.row-input{width:100%;background:transparent;border:0;outline:0;color:inherit;font:inherit;font-weight:600;text-align:center;padding:0;min-width:0;margin:0}',
+      '.row-input::placeholder{color:inherit;opacity:.55;font-weight:600}',
+      '.row-input[type=number]{appearance:textfield;-moz-appearance:textfield}',
+      '.row-input[type=number]::-webkit-inner-spin-button,.row-input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}',
+      '.row-btn{background:transparent;border:0;padding:0;color:#bdbdc0;font:inherit;font-size:21px;line-height:1;cursor:pointer;width:100%;text-align:center}',
+      '.row-btn:hover{color:#fff}',
+      '.row.active .row-btn:hover{color:#161617}',
+      '.row-note{grid-column:2/-1;grid-row:2;font-size:11px;color:#b2b2b7;margin-top:-2px;padding-bottom:3px;pointer-events:none}',
+      '.row.active .row-note{color:#49494c}',
+      '.info-block{list-style:none;margin:8px 10px 10px;color:#b6b6ba;font-size:12px;display:flex;flex-direction:column;gap:5px}',
+      '.info-line{display:flex;align-items:center;gap:7px;font-weight:600;color:#ededed}',
       '.status-dot{width:8px;height:8px;border-radius:50%;background:#6f7a8a;display:inline-block;flex:0 0 auto}',
-      '.status-dot.ok{background:#2bd82b}',
+      '.status-dot.ok{background:#7bd88f}',
       '.status-dot.warn{background:#e0b341}',
-      '.status-dot.err{background:#e5534b}',
-      '.small{font-size:10.5px}',
+      '.status-dot.err{background:#ff7b72}',
+      '.muted{color:#b6b6ba;font-size:12px}',
+      '.error{color:#ff8a80;font-size:12px}',
+      '.small{font-size:11px}',
+      '.list{display:flex;flex-direction:column;margin:2px 0 8px;border-bottom:1px solid #424245}',
+      '.list-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-top:1px solid #424245}',
+      '.list-row:first-child{border-top:0}',
+      '.list-main{min-width:0;flex:1}',
+      '.list-title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.list-sub{font-size:11px;color:#b6b6ba;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.list-side{display:flex;align-items:center;gap:6px;flex:0 0 auto}',
+      '.mini{background:transparent;border:1px solid #66666b;color:#e8e8e8;border-radius:0;font:inherit;font-size:11px;font-weight:600;padding:3px 9px;cursor:pointer}',
+      '.mini:hover,.mini.active{background:#f2f2f2;color:#161617;border-color:#f2f2f2}',
+      '.status-pill{font-size:10px;font-weight:600;padding:2px 7px;background:#333336;color:#d0d0d4;white-space:nowrap}',
+      '.status-pill.ok{background:rgba(123,216,143,.16);color:#7bd88f}',
+      '.status-pill.warn{background:rgba(224,179,65,.16);color:#e0b341}',
+      '.status-pill.err{background:rgba(255,123,114,.16);color:#ff7b72}',
+      '.table-wrap{max-height:200px;overflow:auto;margin:2px 0 8px;border-bottom:1px solid #424245}',
+      ':is(.ping-table,.history-table){width:100%;border-collapse:collapse;font-size:12px}',
+      ':is(.ping-table,.history-table) th{position:sticky;top:0;background:#252527;color:#b6b6ba;font-weight:600;text-align:left;padding:6px 10px;font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;border-bottom:1px solid #555558}',
+      ':is(.ping-table,.history-table) td{padding:6px 10px;border-bottom:1px solid #3a3a3d}',
+      ':is(.ping-table,.history-table) tr:hover td{background:#2d2d30}',
+      '.ping-cell{font-variant-numeric:tabular-nums;font-weight:600}',
+      '.ping-cell.good{color:#7bd88f}',
+      '.ping-cell.mid{color:#e0b341}',
+      '.ping-cell.bad{color:#ff7b72}',
+      '.mem-grid{list-style:none;display:grid;grid-template-columns:1fr 1fr;margin:4px 0 8px;border-top:1px solid #424245}',
+      '.mem{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:7px 10px;border-bottom:1px solid #424245}',
+      '.mem:nth-child(odd){border-right:1px solid #424245}',
+      '.mem span{font-size:10.5px;color:#b6b6ba;text-transform:uppercase;letter-spacing:.08em}',
+      '.mem b{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}',
+      '#sessionHistory{margin-top:14px;border-top:1px solid #555558}',
+      '#sessionHistory summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;min-height:40px;padding:5px 10px;border-bottom:1px solid #424245;font-weight:600;font-size:14px;color:#ededed}',
+      '#sessionHistory summary::-webkit-details-marker{display:none}',
+      '#sessionHistory summary::after{content:"›";color:#bdbdc0;font-size:21px;line-height:1;transform:rotate(0deg)}',
+      '#sessionHistory[open] summary::after{transform:rotate(90deg)}',
+      '#sessionHistory summary:hover:not(.active){background:#2b2b2e}',
+      '#sessionHistory summary.active{background:#f2f2f2;color:#161617;border-color:transparent}',
+      '#sessionHistory summary.active::after{color:#49494c}',
+      '#historyStatus{margin:8px 10px}',
+      '#historyTable{font-variant-numeric:tabular-nums}',
+      '.foot{flex:0 0 auto;padding:10px clamp(14px,5vw,38px) 16px;background:#252527}',
+      '.desc{margin:0 0 10px;color:#c8c8cc;font-size:13px;line-height:1.35;min-height:18px}',
+      '.foot-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;border-top:1px solid #555558;padding-top:10px}',
+      '.keys{display:flex;flex-wrap:wrap;align-items:center;gap:5px 16px;color:#c8c8cc;font-size:12px;min-width:0;flex:1 1 300px}',
+      '.keys span{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}',
+      'kbd{display:inline-block;min-width:23px;padding:1px 5px;border:1px solid #737378;color:#f1f1f1;font:600 11px "Segoe UI",sans-serif;text-align:center;line-height:1.35}',
+      '.actions{display:flex;gap:8px;flex:0 0 auto;margin-left:auto}',
+      '.btn{background:transparent;border:1px solid #66666b;color:#e8e8e8;border-radius:0;padding:6px 11px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}',
+      '.btn:hover{background:#333336;border-color:#8a8a8f}',
+      '.btn.primary{background:#f2f2f2;border-color:#f2f2f2;color:#161617}',
+      '.btn.primary:hover{background:#fff;border-color:#fff}',
+      '.btn:disabled{opacity:.45;cursor:default}',
+      '.btn.active{background:#f2f2f2;border-color:#f2f2f2;color:#161617;outline:2px solid #8fc7ff;outline-offset:2px}',
+      '.btn.primary.active{background:#161617;border-color:#f2f2f2;color:#f2f2f2}',
+      '.btn.active:hover{background:#fff;color:#161617;border-color:#fff}',
+      '.btn.primary.active:hover{background:#161617;border-color:#f2f2f2;color:#f2f2f2}',
+      '.panel :focus-visible,.panel .pad-focus{outline:2px solid #8fc7ff;outline-offset:2px}',
       '.hud{position:fixed;top:12px;left:12px;pointer-events:none;background:rgba(15,17,21,.82);border:1px solid #232a36;border-radius:9px;padding:8px 10px;display:flex;flex-direction:column;gap:3px;font-variant-numeric:tabular-nums;min-width:152px}',
       '.hud-row{display:flex;justify-content:space-between;gap:16px;font-size:11px;color:#8b95a4}',
       '.hud-row b{color:#e7eaf0;font-weight:600}',
@@ -1161,178 +1711,425 @@
     return style;
   }
 
+  // Bind only our own template text and attributes. Translations are never
+  // parsed as markup and user data (such as console names) stays untouched.
+  var panelBindings = [];
+  var visibleBindings = [];
+  var panelLanguage = '';
+  function applyTranslations(bindings) {
+    bindings.forEach(function (apply) { apply(); });
+  }
+
+  function syncVisibleLanguage() {
+    var lang = ui.language();
+    if (host.lang === lang) return;
+    host.lang = lang;
+    applyTranslations(visibleBindings);
+    if (state.hudVisible) renderHud();
+  }
+
   function buildTemplate() {
     var wrap = document.createElement('div');
     wrap.className = 'wrap';
     wrap.innerHTML = [
-      '<div class="pill" id="pill" title="Abrir panel The Box (F9)"><span class="pill-dot"></span><span>The Box · F9</span></div>',
+      '<div class="pill" id="pill" title="{{open}}"><span class="pill-dot"></span><span>The Box · F9</span></div>',
 
-      '<div class="panel hidden" id="panel" role="dialog" aria-label="The Box">',
+      '<div class="panel hidden" id="panel" role="dialog" aria-modal="true" aria-labelledby="panelTitle">',
       '  <div class="head">',
-      '    <div class="brand"><span class="logo">◉</span> The Box <span class="hint">F9</span></div>',
-      '    <button class="icon" id="closeBtn" title="Cerrar (Esc)">✕</button>',
+      '    <div class="eyebrow">The Box</div>',
+      '    <h1 class="title" id="panelTitle">{{options}}</h1>',
+      '    <button class="close" type="button" id="closeBtn" title="{{close}}" aria-label="{{close}}">✕</button>',
       '  </div>',
-      '  <div class="tabs" id="tabs">',
-      '    <button class="tab active" id="streamTab" data-tab="stream">General</button>',
-      '    <button class="tab" id="regionsTab" data-tab="regions">Regiones</button>',
-      '    <button class="tab" data-tab="remote">Remote Play</button>',
-      '    <button class="tab" data-tab="perf">Rendimiento</button>',
+      '  <div class="tabs" id="tabs" role="tablist" aria-label="{{options}}">',
+      '    <button class="tab active" type="button" role="tab" id="streamTab" data-tab="stream" data-desc="descSectionGeneral" aria-selected="true" aria-controls="panel-stream">{{general}}</button>',
+      '    <button class="tab native-only" type="button" role="tab" id="videoTab" data-tab="video" data-desc="descSectionVideo" aria-selected="false" aria-controls="panel-video" tabindex="-1">{{video}}</button>',
+      '    <button class="tab" type="button" role="tab" id="regionsTab" data-tab="regions" data-desc="descSectionRed" aria-selected="false" aria-controls="panel-regions" tabindex="-1">{{network}}</button>',
+      '    <button class="tab" type="button" role="tab" id="controllerTab" data-tab="controller" data-desc="descSectionController" aria-selected="false" aria-controls="panel-controller" tabindex="-1">{{controller}}</button>',
+      '    <button class="tab" type="button" role="tab" id="remoteTab" data-tab="remote" data-desc="descSectionRemote" aria-selected="false" aria-controls="panel-remote" tabindex="-1">{{remotePlay}}</button>',
+      '    <button class="tab" type="button" role="tab" id="perfTab" data-tab="perf" data-desc="descSectionPerf" aria-selected="false" aria-controls="panel-perf" tabindex="-1">{{performance}}</button>',
       '  </div>',
       '  <div class="body">',
 
-      '    <section class="tab-panel hidden" data-panel="regions">',
-      '      <div class="section-title">Acceso al portal · WebView2</div>',
-      '      <div class="muted small bx-only">La región de juego y el acceso al servicio se configuran en Better xCloud.</div>',
-      '      <div class="field"><label>Servidor de bypass</label>',
-      '        <select id="bypassSel">',
-      '          <option value="off">Off · Desactivado</option>',
-      '          <option value="us">US · Estados Unidos</option>',
-      '          <option value="br">BR · Brasil</option>',
-      '          <option value="jp">JP · Japón</option>',
-      '          <option value="kr">KR · Corea</option>',
-      '          <option value="pl">PL · Polonia</option>',
-      '          <option value="custom">Custom IP · Personalizada</option>',
-      '        </select>',
-      '      </div>',
-      '      <div class="field hidden" id="bypassIpWrap"><label>IP personalizada del bypass</label>',
-      '        <input id="bypassIp" type="text" placeholder="143.244.47.65" spellcheck="false" autocomplete="off">',
-      '      </div>',
-      '      <div class="field native-only"><label>Región Azure preferida</label><select id="regionSel"></select></div>',
-      '      <div class="field-row">',
-      '        <button class="btn" id="pingBtn">Medir latencia</button>',
-      '        <button class="btn native-only" id="fastBtn">Elegir la más rápida</button>',
-      '      </div>',
-      '      <div class="section-title">Latencia por región</div>',
-      '      <div class="table-wrap"><table class="ping-table">',
-      '        <thead><tr><th>Región</th><th>Ping</th><th>Acción</th></tr></thead>',
+      '    <section class="tab-panel" id="panel-stream" data-panel="stream" role="tabpanel" aria-labelledby="streamTab">',
+      '      <ol class="options">',
+      '        <li class="row" data-desc="descPortal">',
+      '          <label class="row-label" for="modeSel">{{portal}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="modeSelVal"></span>',
+      '              <select id="modeSel" class="row-native">',
+      '                <option value="play_xbox">{{modern}}</option>',
+      '                <option value="classic_better_xcloud">xbox.com/play + Better xCloud</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descLanguage">',
+      '          <label class="row-label" for="uiLang">{{appLanguage}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="uiLangVal"></span>',
+      '              <select id="uiLang" class="row-native">',
+      '                <option value="auto">{{system}}</option>',
+      '                <option value="es">Español</option>',
+      '                <option value="en">English</option>',
+      '                <option value="pt-BR">Português (Brasil)</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row row-text" data-desc="descLocale">',
+      '          <label class="row-label" for="localeInput">{{locale}}</label>',
+      '          <span class="row-value text"><span class="val-wrap"><input id="localeInput" class="row-input" type="text" placeholder="es-ES" spellcheck="false" autocomplete="off"></span></span>',
+      '        </li>',
+      '        <li class="row" data-desc="descFullscreen">',
+      '          <label class="row-label" for="startFullscreen">{{fullscreen}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="startFullscreenVal"></span><input id="startFullscreen" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="group-head">Better xCloud</li>',
+      '        <li class="info-block">',
+      '          <div class="info-line"><span class="status-dot" id="bxDot"></span><span id="bxStatusText">{{checking}}</span></div>',
+      '          <div class="muted" id="engineNote"></div>',
+      '        </li>',
+      '        <li class="row row-action bx-only" data-desc="descBxOpen">',
+      '          <span class="row-label">{{bxSettings}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="bxOpen" aria-label="{{bxSettings}}" title="{{bxSettings}}">›</button></span>',
+      '        </li>',
+      '        <li class="row" data-desc="descAutoBx">',
+      '          <label class="row-label" for="autoBx">{{autoBx}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="autoBxVal"></span><input id="autoBx" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row row-action" data-desc="descBxUpdate">',
+      '          <span class="row-label">{{update}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="bxUpdateBtn" aria-label="{{update}}" title="{{update}}">›</button></span>',
+      '        </li>',
+      '      </ol>',
+      '    </section>',
+
+      '    <section class="tab-panel native-only hidden" id="panel-video" data-panel="video" role="tabpanel" aria-labelledby="videoTab">',
+      '      <ol class="options">',
+      '        <li class="row" data-desc="descRes">',
+      '          <label class="row-label" for="resSel">{{resolution}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="resSelVal"></span>',
+      '              <select id="resSel" class="row-native">',
+      '                <option value="auto">Auto</option>',
+      '                <option value="p720">720p</option>',
+      '                <option value="p1080">1080p</option>',
+      '                <option value="p1080_hq">1080p HQ</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descCodec">',
+      '          <label class="row-label" for="codecSel">{{codec}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="codecSelVal"></span>',
+      '              <select id="codecSel" class="row-native">',
+      '                <option value="default">{{default}}</option>',
+      '                <option value="high">{{high}}</option>',
+      '                <option value="low">{{low}}</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descBitrate">',
+      '          <label class="row-label" for="bitrateRange">{{maxRate}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="bitrateVal">0 kbps</span><input id="bitrateRange" type="range" min="0" max="25000" step="1" value="0" class="row-range"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '          <div class="row-note" id="bitrateHint">{{rateHint}}</div>',
+      '        </li>',
+      '        <li class="row" data-desc="descIpv6">',
+      '          <label class="row-label" for="ipv6Chk">{{ipv6}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="ipv6ChkVal"></span><input id="ipv6Chk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '      </ol>',
+      '    </section>',
+
+      '    <section class="tab-panel hidden" id="panel-regions" data-panel="regions" role="tabpanel" aria-labelledby="regionsTab">',
+      '      <ol class="options">',
+      '        <li class="row" data-desc="descBypass">',
+      '          <label class="row-label" for="bypassSel">{{bypass}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="bypassSelVal"></span>',
+      '              <select id="bypassSel" class="row-native">',
+      '                <option value="off">{{off}}</option>',
+      '                <option value="us">{{us}}</option>',
+      '                <option value="br">{{br}}</option>',
+      '                <option value="jp">{{jp}}</option>',
+      '                <option value="kr">{{kr}}</option>',
+      '                <option value="pl">{{pl}}</option>',
+      '                <option value="custom">{{custom}}</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row row-text hidden" id="bypassIpWrap" data-desc="descBypassIp">',
+      '          <label class="row-label" for="bypassIp">{{customIp}}</label>',
+      '          <span class="row-value text"><span class="val-wrap"><input id="bypassIp" type="text" class="row-input" placeholder="143.244.47.65" spellcheck="false" autocomplete="off"></span></span>',
+      '        </li>',
+      '        <li class="row native-only" data-desc="descRegion">',
+      '          <label class="row-label" for="regionSel">{{azure}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="regionSelVal"></span><select id="regionSel" class="row-native"></select></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row row-action" data-desc="descPing">',
+      '          <span class="row-label">{{ping}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="pingBtn" aria-label="{{ping}}" title="{{ping}}">›</button></span>',
+      '        </li>',
+      '        <li class="row row-action native-only" data-desc="descFast">',
+      '          <span class="row-label">{{fast}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="fastBtn" aria-label="{{fast}}" title="{{fast}}">›</button></span>',
+      '        </li>',
+      '      </ol>',
+      '      <div class="group-head outside">{{latency}}</div>',
+      '      <div class="table-wrap" data-desc="descUseRegion"><table class="ping-table">',
+      '        <thead><tr><th>{{region}}</th><th>Ping</th><th>{{action}}</th></tr></thead>',
       '        <tbody id="pingBody"></tbody>',
       '      </table></div>',
-      '      <div class="section-title">Regiones descubiertas (Microsoft)</div>',
-      '      <div id="discoveredList" class="list"><div class="muted">Sin datos todavía.</div></div>',
+      '      <div class="group-head outside">{{discovered}}</div>',
+      '      <div id="discoveredList" class="list" data-desc="descUseRegion"><div class="muted">{{empty}}</div></div>',
       '    </section>',
 
-      '    <section class="tab-panel" data-panel="stream">',
-      '      <div class="section-title">Modo de portal</div>',
-      '      <div class="field"><label>Motor de streaming</label>',
-      '        <select id="modeSel">',
-      '          <option value="play_xbox">play.xbox.com (Motor Rust)</option>',
-      '          <option value="classic_better_xcloud">xbox.com/play + Better xCloud</option>',
-      '        </select>',
-      '      </div>',
-      '      <div class="field"><label>Idioma del portal</label>',
-      '        <input id="localeInput" type="text" placeholder="es-ES" spellcheck="false" autocomplete="off">',
-      '      </div>',
-      '      <label class="check"><input type="checkbox" id="startFullscreen"> Iniciar en pantalla completa</label>',
-      '      <div class="section-title">Better xCloud</div>',
-      '      <div class="bx-card">',
-      '        <div class="bx-line"><span class="status-dot" id="bxDot"></span><span id="bxStatusText">Comprobando…</span></div>',
-      '        <div class="muted" id="engineNote"></div>',
-      '        <button class="btn primary wide bx-only" id="bxOpen">Ajustes de Better xCloud</button>',
-      '        <label class="check"><input type="checkbox" id="autoBx"> Actualizar Better xCloud automáticamente</label>',
-      '        <button class="btn wide" id="bxUpdateBtn">Descargar / Actualizar Better xCloud</button>',
-      '      </div>',
-      '      <div class="native-only">',
-      '      <div class="section-title">Vídeo · Cloud Gaming</div>',
-      '      <div class="grid2">',
-      '        <div class="field"><label>Resolución</label>',
-      '          <select id="resSel">',
-      '            <option value="auto">Auto</option>',
-      '            <option value="p720">720p</option>',
-      '            <option value="p1080">1080p</option>',
-      '            <option value="p1080_hq">1080p HQ</option>',
-      '          </select>',
-      '        </div>',
-      '        <div class="field"><label>Perfil de códec</label>',
-      '          <select id="codecSel">',
-      '            <option value="default">Predeterminado</option>',
-      '            <option value="high">High (4d)</option>',
-      '            <option value="low">Low (420)</option>',
-      '          </select>',
-      '        </div>',
-      '      </div>',
-      '      <div class="field"><label>Bitrate máximo <span id="bitrateVal">0 kbps</span></label>',
-      '        <input id="bitrateRange" type="range" min="0" max="25000" step="1" value="0">',
-      '        <div class="muted small" id="bitrateHint">Máximo de The Box: 25.000 kbps · 0 = automático</div>',
-      '      </div>',
-      '      <div class="checks">',
-      '        <label class="check"><input type="checkbox" id="ipv6Chk"> Preferir IPv6</label>',
-      '      </div>',
-      '      <div class="field"><label>Mouse &amp; teclado nativo</label>',
-      '        <select id="mkbSel">',
-      '          <option value="default">Predeterminado</option>',
-      '          <option value="on">Activado</option>',
-      '          <option value="off">Desactivado</option>',
-      '        </select>',
-      '      </div>',
-      '      </div>',
+      '    <section class="tab-panel hidden" id="panel-controller" data-panel="controller" role="tabpanel" aria-labelledby="controllerTab">',
+      '      <ol class="options">',
+      '        <li class="row" data-desc="descVib">',
+      '          <label class="row-label" for="vibChk">{{rumble}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="vibChkVal"></span><input id="vibChk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row native-only" data-desc="descMkb">',
+      '          <label class="row-label" for="mkbSel">{{mkb}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="mkbSelVal"></span>',
+      '              <select id="mkbSel" class="row-native">',
+      '                <option value="default">{{default}}</option>',
+      '                <option value="on">{{on}}</option>',
+      '                <option value="off">{{disabled}}</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="info-block" data-desc="descGuide">',
+      '          <div class="muted small">{{guide}}</div>',
+      '          <div class="info-line"><span id="padInfo"></span></div>',
+      '        </li>',
+      '      </ol>',
       '    </section>',
 
-      '    <section class="tab-panel hidden" data-panel="remote">',
-      '      <div class="actions"><button class="btn primary wide" id="scanBtn">Buscar mis consolas Xbox</button></div>',
-      '      <div id="consolesList" class="list"><div class="muted">Pulsa buscar para detectar tus consolas.</div></div>',
-      '      <div class="muted bx-only">Better xCloud gestiona el vídeo en esta página. En el portal moderno se utiliza el perfil de The Box.</div>',
-      '      <div class="native-only">',
-      '      <div class="section-title">Vídeo · Remote Play</div>',
-      '      <div class="field"><label>Resolución</label>',
-      '        <select id="rpResSel">',
-      '          <option value="auto">Auto</option>',
-      '          <option value="p720">720p</option>',
-      '          <option value="p1080">1080p</option>',
-      '          <option value="p1080_hq">1080p HQ</option>',
-      '        </select>',
-      '      </div>',
-      '      <label class="check"><input type="checkbox" id="rpIpv6Chk"> Preferir IPv6 en Remote Play</label>',
-      '      <div class="field"><label>Perfil de códec</label><select id="rpCodec"><option value="">Igual que Cloud</option><option value="default">Predeterminado</option><option value="high">High (4d)</option><option value="low">Low (420)</option></select></div>',
-      '      <div class="field"><label>Bitrate máximo (kbps) · 0 = automático</label><input id="rpBitrate" type="number" min="0" max="25000" placeholder="Igual que Cloud"></div>',
-      '      </div>',
+      '    <section class="tab-panel hidden" id="panel-remote" data-panel="remote" role="tabpanel" aria-labelledby="remoteTab">',
+      '      <ol class="options">',
+      '        <li class="row row-action" data-desc="descScan">',
+      '          <span class="row-label">{{scan}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="scanBtn" aria-label="{{scan}}" title="{{scan}}">›</button></span>',
+      '        </li>',
+      '      </ol>',
+      '      <div id="consolesList" class="list" data-desc="descConnect"><div class="muted">{{scanHint}}</div></div>',
+      '      <div class="muted bx-only">{{rpHint}}</div>',
+      '      <ol class="options native-only">',
+      '        <li class="group-head">{{rpVideo}}</li>',
+      '        <li class="row" data-desc="descRpRes">',
+      '          <label class="row-label" for="rpResSel">{{resolution}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="rpResSelVal"></span>',
+      '              <select id="rpResSel" class="row-native">',
+      '                <option value="auto">Auto</option>',
+      '                <option value="p720">720p</option>',
+      '                <option value="p1080">1080p</option>',
+      '                <option value="p1080_hq">1080p HQ</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descRpIpv6">',
+      '          <label class="row-label" for="rpIpv6Chk">{{rpIpv6}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="rpIpv6ChkVal"></span><input id="rpIpv6Chk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descRpCodec">',
+      '          <label class="row-label" for="rpCodec">{{codec}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="rpCodecVal"></span>',
+      '              <select id="rpCodec" class="row-native"><option value="">{{inherit}}</option><option value="default">{{default}}</option><option value="high">{{high}}</option><option value="low">{{low}}</option></select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descRpBitrate">',
+      '          <label class="row-label" for="rpBitrate">{{rpRate}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><input id="rpBitrate" type="number" class="row-input" min="0" max="25000" placeholder="{{inherit}}"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '      </ol>',
       '    </section>',
 
-      '    <section class="tab-panel hidden" data-panel="perf">',
-      '      <div class="section-title">Mando y vídeo</div>',
-      '      <div class="muted small">LB/RB cambia de pestaña · Cruceta navega y ajusta · A selecciona · B cierra</div>',
-      '      <label class="check"><input type="checkbox" id="vibChk"> Vibración del puente XInput</label>',
-      '      <div class="bx-card"><span id="padInfo"></span><span id="decoderInfo"></span><button class="btn" id="diagBtn">Actualizar diagnóstico</button></div>',
-      '      <div class="section-title">Memoria</div>',
-      '      <div class="mem-grid">',
-      '        <div class="mem"><span>Total</span><b id="memTotal">—</b></div>',
-      '        <div class="mem"><span>Rust App</span><b id="memApp">—</b></div>',
-      '        <div class="mem"><span>WebView2</span><b id="memWeb">—</b></div>',
-      '        <div class="mem"><span>Procesos</span><b id="memProc">—</b></div>',
-      '      </div>',
-      '      <div class="field-row">',
-      '        <button class="btn" id="memRefreshBtn">Actualizar</button>',
-      '        <button class="btn" id="memTrimBtn">Liberar RAM</button>',
-      '      </div>',
-      '      <div class="section-title">Rendimiento</div>',
-      '      <div class="field"><label>Prioridad del proceso</label>',
-      '        <select id="prioSel">',
-      '          <option value="normal">Normal</option>',
-      '          <option value="above_normal">Por encima de lo normal</option>',
-      '          <option value="high">Alta</option>',
-      '        </select>',
-      '      </div>',
-      '      <div class="checks">',
-      '        <label class="check"><input type="checkbox" id="sleepChk"> Evitar suspensión</label>',
-      '        <label class="check"><input type="checkbox" id="teleChk"> Bloquear telemetría en WebView2</label>',
-      '        <label class="check"><input type="checkbox" id="lowLatChk"> Flags GPU baja latencia</label>',
-      '        <label class="check"><input type="checkbox" id="hudChk"> HUD de The Box</label>',
-      '      </div>',
+      '    <section class="tab-panel hidden" id="panel-perf" data-panel="perf" role="tabpanel" aria-labelledby="perfTab">',
+      '      <ol class="options">',
+      '        <li class="row" data-desc="descPriority">',
+      '          <label class="row-label" for="prioSel">{{priority}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="prioSelVal"></span>',
+      '              <select id="prioSel" class="row-native">',
+      '                <option value="normal">Normal</option>',
+      '                <option value="above_normal">{{above}}</option>',
+      '                <option value="high">{{top}}</option>',
+      '              </select>',
+      '            </span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descSleep">',
+      '          <label class="row-label" for="sleepChk">{{sleep}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="sleepChkVal"></span><input id="sleepChk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descTelemetry">',
+      '          <label class="row-label" for="teleChk">{{tracking}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="teleChkVal"></span><input id="teleChk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descLowLat">',
+      '          <label class="row-label" for="lowLatChk">{{gpu}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="lowLatChkVal"></span><input id="lowLatChk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row" data-desc="descHud">',
+      '          <label class="row-label" for="hudChk">{{hud}}</label>',
+      '          <span class="row-value">',
+      '            <button type="button" class="arrow" data-step="-1" tabindex="-1" aria-hidden="true">‹</button>',
+      '            <span class="val-wrap"><span class="val-text" id="hudChkVal"></span><input id="hudChk" type="checkbox" class="row-native"></span>',
+      '            <button type="button" class="arrow" data-step="1" tabindex="-1" aria-hidden="true">›</button>',
+      '          </span>',
+      '        </li>',
+      '        <li class="row row-action" data-desc="descDiag">',
+      '          <span class="row-label">{{diagnostics}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="diagBtn" aria-label="{{diagnostics}}" title="{{diagnostics}}">›</button></span>',
+      '        </li>',
+      '        <li class="info-block"><div class="info-line"><span id="decoderInfo"></span></div></li>',
+      '        <li class="group-head">{{memory}}</li>',
+      '        <li class="mem-grid">',
+      '          <div class="mem"><span>Total</span><b id="memTotal">—</b></div>',
+      '          <div class="mem"><span>The Box</span><b id="memApp">—</b></div>',
+      '          <div class="mem"><span>WebView2</span><b id="memWeb">—</b></div>',
+      '          <div class="mem"><span>{{processes}}</span><b id="memProc">—</b></div>',
+      '        </li>',
+      '        <li class="row row-action" data-desc="descMemRefresh">',
+      '          <span class="row-label">{{refresh}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="memRefreshBtn" aria-label="{{refresh}}" title="{{refresh}}">›</button></span>',
+      '        </li>',
+      '        <li class="row row-action" data-desc="descMemTrim">',
+      '          <span class="row-label">{{trim}}</span>',
+      '          <span class="row-value action"><button type="button" class="row-btn" id="memTrimBtn" aria-label="{{trim}}" title="{{trim}}">›</button></span>',
+      '        </li>',
+      '      </ol>',
+      '      <details id="sessionHistory" data-desc="descHistory">',
+      '        <summary>{{sessionHistory}}</summary>',
+      '        <p class="muted" id="historyStatus"></p>',
+      '        <div class="table-wrap hidden" id="historyTable"><table class="history-table">',
+      '          <thead><tr><th scope="col">{{sampleTime}}</th><th scope="col">RTT (ms)</th><th scope="col">{{jitter}} (ms)</th><th scope="col">{{loss}} (%)</th></tr></thead>',
+      '          <tbody id="historyBody"></tbody>',
+      '        </table></div>',
+      '      </details>',
       '    </section>',
 
       '  </div>',
-      '  <div class="footer"><button class="btn" id="resetBtn">Restablecer</button><button class="btn primary" id="saveBtn">Guardar cambios</button></div>',
+      '  <footer class="foot">',
+      '    <p class="desc" id="panelDesc"></p>',
+      '    <div class="foot-bar">',
+      '      <div class="keys" id="keyHints">',
+      '        <span><kbd>↑ ↓</kbd> {{keySelect}}</span>',
+      '        <span><kbd>← →</kbd> {{keyAdjust}}</span>',
+      '        <span><kbd>Esc</kbd> {{keyBack}}</span>',
+      '        <span><kbd>{{padLabel}}</kbd> {{padKeys}}</span>',
+      '        <span><kbd>{{mouseLabel}}</kbd> {{mouseClick}}</span>',
+      '      </div>',
+      '      <div class="actions"><button class="btn" type="button" id="resetBtn" data-desc="descReset">{{reset}}</button><button class="btn primary" type="button" id="saveBtn" data-desc="descSave">{{save}}</button></div>',
+      '    </div>',
+      '  </footer>',
       '</div>',
 
       '<div class="hud hidden" id="hud">',
-      '  <div class="hud-row"><span title="FPS del vídeo recibido (stream), no del render del juego">FPS vídeo</span><b id="hudFps">—</b></div>',
-      '  <div class="hud-row"><span>Bitrate</span><b id="hudBitrate">—</b></div>',
+      '  <div class="hud-row"><span title="{{fpsTitle}}">{{fps}}</span><b id="hudFps">—</b></div>',
+      '  <div class="hud-row"><span>{{rate}}</span><b id="hudBitrate">—</b></div>',
       '  <div class="hud-row"><span>RTT</span><b id="hudRtt">—</b></div>',
-      '  <div class="hud-row"><span>Pérdida</span><b id="hudLoss">—</b></div>',
-      '  <div class="hud-row"><span>Resolución</span><b id="hudRes">—</b></div>',
+      '  <div class="hud-row"><span>{{packetsLost}}</span><b id="hudLoss">—</b></div>',
+      '  <div class="hud-row"><span>{{resolution}}</span><b id="hudRes">—</b></div>',
       '</div>',
 
       '<div class="toasts" id="toasts"></div>'
     ].join('\n');
+    var panel = wrap.querySelector('#panel');
+    function bind(node, property) {
+      var original = node[property];
+      if (!original || original.indexOf('{{') === -1) return;
+      var bindings = panel.contains(node) ? panelBindings : visibleBindings;
+      bindings.push(function () {
+        node[property] = original.replace(/{{(\w+)}}/g, function (_, key) { return translate(key); });
+      });
+    }
+    var walker = document.createTreeWalker(wrap, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) bind(walker.currentNode, 'nodeValue');
+    wrap.querySelectorAll('[title], [placeholder], [aria-label]').forEach(function (node) {
+      bind(node, 'title');
+      bind(node, 'placeholder');
+      var aria = node.getAttribute('aria-label');
+      if (aria && aria.indexOf('{{') !== -1) {
+        var bindings = panel.contains(node) ? panelBindings : visibleBindings;
+        bindings.push(function () {
+          node.setAttribute('aria-label', aria.replace(/{{(\w+)}}/g, function (_, key) { return translate(key); }));
+        });
+      }
+    });
     return wrap;
   }
 
@@ -1355,11 +2152,47 @@
     var panel = getEl('panel');
     if (panel) {
       var markPanelDirty = function (e) {
+        if (e.target) updateRowDisplay(e.target);
         if (e.target && e.target.id === 'hudChk') return;
         panelDirty = true;
       };
       panel.addEventListener('input', markPanelDirty);
       panel.addEventListener('change', markPanelDirty);
+      panel.addEventListener('click', function (e) {
+        var target = e.target;
+        if (!target || !target.closest) return;
+        var arrow = target.closest('.arrow');
+        if (arrow) {
+          var row = arrow.closest('.row');
+          if (!row) return;
+          syncActiveFromElement(row);
+          var control = rowControl(row);
+          if (control) stepControl(control, parseInt(arrow.getAttribute('data-step'), 10) || 0);
+          return;
+        }
+        var item = target.closest(NAV_ITEM_SELECTOR);
+        if (item) syncActiveFromElement(item);
+      });
+      panel.addEventListener('focusin', function (e) {
+        var target = e.target;
+        if (!target || !target.closest) return;
+        var tab = target.closest('.tab');
+        if (tab && panel.contains(tab)) {
+          updateDescription(tab);
+          return;
+        }
+        var item = target.closest(NAV_ITEM_SELECTOR);
+        if (item && panel.contains(item)) {
+          var items = selectableItems();
+          var index = items.indexOf(item);
+          if (index >= 0) {
+            activeIndex = index;
+            syncActiveItem(false);
+          } else {
+            updateDescription(item);
+          }
+        }
+      });
     }
 
     var bypassSel = getEl('bypassSel');
@@ -1385,9 +2218,10 @@
       getEl('fastBtn').disabled = chooseFastest;
     });
     getEl('diagBtn').addEventListener('click', refreshDiagnostics);
+    getEl('sessionHistory').addEventListener('toggle', renderHistory);
     getEl('bxOpen').addEventListener('click', openBetterSettings);
     getEl('resetBtn').addEventListener('click', function () {
-      if (!window.confirm('¿Restablecer The Box? Tus preferencias de Better xCloud se conservarán.')) return;
+      if (!window.confirm(translate('confirm'))) return;
       applyDraft(clone(window.__THE_BOX_DEFAULTS__));
     });
 
@@ -1395,7 +2229,7 @@
     if (pingBtn) {
       pingBtn.addEventListener('click', function () {
         ipc({ cmd: 'ping_regions' });
-        toast('info', 'Midiendo latencia de regiones…');
+        toast('info', translate('measuring'));
       });
     }
 
@@ -1415,7 +2249,7 @@
     if (memTrim) {
       memTrim.addEventListener('click', function () {
         ipc({ cmd: 'trim_memory' });
-        toast('info', 'Liberando memoria…');
+        toast('info', translate('trimming'));
       });
     }
 
@@ -1430,7 +2264,7 @@
     if (bxUpdate) {
       bxUpdate.addEventListener('click', function () {
         ipc({ cmd: 'update_better_xcloud' });
-        toast('info', 'Descargando / actualizando Better xCloud…');
+        toast('info', translate('downloading'));
       });
     }
   }
@@ -1446,7 +2280,7 @@
 
     var auto = document.createElement('option');
     auto.value = 'default';
-    auto.textContent = 'Predeterminado (automático)';
+    auto.textContent = translate('automatic');
     select.appendChild(auto);
 
     var regions = currentRegions();
@@ -1521,14 +2355,12 @@
       root.appendChild(buildStyle());
       root.appendChild(buildTemplate());
 
-      buildRegionOptions();
-      renderPingTableBase();
       wire();
-      renderAll();
-      renderPing([]);
+      syncVisibleLanguage();
+      setHud(!!state.cfg.show_stats_hud, false);
+      getEl('pill').classList.toggle('streaming', state.streamActive);
       flushBuffer();
       flushToasts();
-      setStreamActive(state.streamActive);
       sendReady();
       startHostGuard();
     } else {

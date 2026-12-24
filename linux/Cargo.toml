@@ -1,0 +1,13 @@
+[package]
+name = "the-box"
+version = "0.2.0-linux.1"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[profile.release]
+strip = true
+lto = true
+panic = "abort"
+opt-level = "s"

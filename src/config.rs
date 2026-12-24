@@ -95,6 +95,8 @@ pub enum ProcessPriority {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Interface preference, independent of site and stream locales.
+    pub ui_language: crate::i18n::Language,
     /// Which portal to load.
     pub portal_mode: PortalMode,
     /// Locale used in the portal URL (for example `es-ES`).
@@ -146,6 +148,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            ui_language: Default::default(),
             portal_mode: PortalMode::PlayXbox,
             site_locale: "es-ES".to_string(),
             bypass_country: BypassCountry::Us,

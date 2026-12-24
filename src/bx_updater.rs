@@ -1,5 +1,6 @@
 //! Download, cache and inject the Better xCloud userscript.
 
+use crate::i18n::tr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,9 +59,19 @@ pub fn get_status(scripts_dir: &Path) -> BxScriptStatus {
     let script_path = scripts_dir.join(SCRIPT_FILENAME);
     let Some(script) = load_cached_script(scripts_dir) else {
         let last_error = if script_path.exists() {
-            "el script de Better xCloud en caché no es válido".to_string()
+            tr(
+                "el script de Better xCloud en caché no es válido",
+                "Invalid cached Better xCloud script",
+                "O script do Better xCloud em cache é inválido",
+            )
+            .to_string()
         } else {
-            "no hay ningún script de Better xCloud en caché".to_string()
+            tr(
+                "no hay ningún script de Better xCloud en caché",
+                "No cached Better xCloud script",
+                "Nenhum script do Better xCloud em cache",
+            )
+            .to_string()
         };
         return BxScriptStatus {
             installed: false,
@@ -127,35 +138,80 @@ pub fn download_or_update(scripts_dir: &Path) -> Result<BxScriptStatus, String> 
         .get(&download_url)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|err| format!("no se pudo descargar Better xCloud: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "{}: {err}",
+                tr(
+                    "no se pudo descargar Better xCloud",
+                    "Could not download Better xCloud",
+                    "Não foi possível baixar o Better xCloud"
+                )
+            )
+        })?;
 
     let body = response
         .body_mut()
         .with_config()
         .limit(MAX_SCRIPT_BYTES)
         .read_to_string()
-        .map_err(|err| format!("respuesta inválida de Better xCloud: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "{}: {err}",
+                tr(
+                    "respuesta inválida de Better xCloud",
+                    "Invalid Better xCloud response",
+                    "Resposta inválida do Better xCloud"
+                )
+            )
+        })?;
 
     if !is_valid_script(&body) {
         if body.len() <= MIN_SCRIPT_BYTES {
             return Err(format!(
-                "el script de Better xCloud es demasiado corto ({} bytes)",
+                "{} ({} bytes)",
+                tr(
+                    "El script de Better xCloud es demasiado corto",
+                    "Better xCloud script is too short",
+                    "O script do Better xCloud é muito curto"
+                ),
                 body.len()
             ));
         }
-        return Err("el script descargado no parece ser Better xCloud".to_string());
+        return Err(tr(
+            "el script descargado no parece ser Better xCloud",
+            "The downloaded script is not recognized as Better xCloud",
+            "O script baixado não foi reconhecido como Better xCloud",
+        )
+        .to_string());
     }
 
-    std::fs::create_dir_all(scripts_dir)
-        .map_err(|err| format!("no se pudo crear {}: {err}", scripts_dir.display()))?;
+    std::fs::create_dir_all(scripts_dir).map_err(|err| {
+        format!(
+            "{} {}: {err}",
+            tr(
+                "No se pudo crear",
+                "Could not create",
+                "Não foi possível criar"
+            ),
+            scripts_dir.display()
+        )
+    })?;
 
     let meta = BxMeta {
         version: version.clone(),
         downloaded_at_unix: unix_now(),
         bytes: body.len(),
     };
-    let meta_json = serde_json::to_vec_pretty(&meta)
-        .map_err(|err| format!("no se pudo serializar la metadata: {err}"))?;
+    let meta_json = serde_json::to_vec_pretty(&meta).map_err(|err| {
+        format!(
+            "{}: {err}",
+            tr(
+                "no se pudo serializar la metadata",
+                "Could not serialize metadata",
+                "Não foi possível serializar os metadados"
+            )
+        )
+    })?;
 
     let script_path = scripts_dir.join(SCRIPT_FILENAME);
     let meta_path = scripts_dir.join(META_FILENAME);
@@ -166,19 +222,40 @@ pub fn download_or_update(scripts_dir: &Path) -> Result<BxScriptStatus, String> 
     if let Err(err) = std::fs::write(&script_tmp, body.as_bytes()) {
         let _ = std::fs::remove_file(&script_tmp);
         let _ = std::fs::remove_file(&meta_tmp);
-        return Err(format!("no se pudo guardar el script: {err}"));
+        return Err(format!(
+            "{}: {err}",
+            tr(
+                "no se pudo guardar el script",
+                "Could not save script",
+                "Não foi possível salvar o script"
+            )
+        ));
     }
     if let Err(err) = std::fs::write(&meta_tmp, &meta_json) {
         let _ = std::fs::remove_file(&script_tmp);
         let _ = std::fs::remove_file(&meta_tmp);
-        return Err(format!("no se pudo guardar la metadata: {err}"));
+        return Err(format!(
+            "{}: {err}",
+            tr(
+                "no se pudo guardar la metadata",
+                "Could not save metadata",
+                "Não foi possível salvar os metadados"
+            )
+        ));
     }
 
     let previous_script = std::fs::read(&script_path).ok();
     if let Err(err) = std::fs::rename(&script_tmp, &script_path) {
         let _ = std::fs::remove_file(&script_tmp);
         let _ = std::fs::remove_file(&meta_tmp);
-        return Err(format!("no se pudo guardar el script: {err}"));
+        return Err(format!(
+            "{}: {err}",
+            tr(
+                "no se pudo guardar el script",
+                "Could not save script",
+                "Não foi possível salvar o script"
+            )
+        ));
     }
     if let Err(err) = std::fs::rename(&meta_tmp, &meta_path) {
         let _ = std::fs::remove_file(&meta_tmp);
@@ -192,7 +269,14 @@ pub fn download_or_update(scripts_dir: &Path) -> Result<BxScriptStatus, String> 
                 let _ = std::fs::remove_file(&script_path);
             }
         }
-        return Err(format!("no se pudo guardar la metadata: {err}"));
+        return Err(format!(
+            "{}: {err}",
+            tr(
+                "no se pudo guardar la metadata",
+                "Could not save metadata",
+                "Não foi possível salvar os metadados"
+            )
+        ));
     }
 
     Ok(BxScriptStatus {

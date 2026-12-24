@@ -37,12 +37,14 @@ mod atomic_file;
 mod bx_updater;
 mod config;
 mod gamepad;
+mod i18n;
 mod ipc;
 mod regions;
 mod tray;
 mod webview_net;
 mod win_opt;
 
+use crate::i18n::tr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -62,6 +64,7 @@ use crate::tray::{AppTray, TrayAction};
 use crate::webview_net::{NetInterceptState, WebViewNetController};
 
 const BX_BRIDGE_JS: &str = include_str!("../assets/js/bx_bridge.js");
+const I18N_JS: &str = include_str!("../assets/js/i18n.js");
 const THE_BOX_CORE_JS: &str = include_str!("../assets/js/the_box_core.js");
 const OVERLAY_UI_JS: &str = include_str!("../assets/js/overlay_ui.js");
 const SPLASH_HTML: &str = include_str!("../assets/splash.html");
@@ -140,26 +143,35 @@ impl AppState {
 
 fn build_document_bundle(config: &AppConfig, bx_cached_raw: Option<&str>) -> String {
     let include_bx = config.portal_mode == PortalMode::ClassicBetterXcloud;
-    let extra = if include_bx {
-        bx_cached_raw.map_or(0, str::len)
+    let wrapped_bx = if include_bx {
+        bx_cached_raw.map(bx_updater::wrap_better_xcloud_for_webview)
     } else {
-        0
+        None
     };
-    let mut out = String::with_capacity(64 * 1024 + extra);
-    out.push_str(&ipc::config_bootstrap_script(config));
+    let mut out = ipc::config_bootstrap_script(config);
     out.push('\n');
     out.push_str("window.__THE_BOX_DEFAULTS__ = ");
     out.push_str(&serde_json::to_string(&AppConfig::default()).expect("serialize defaults"));
     out.push_str(";\n");
+    out.push_str("window.__THE_BOX_SYSTEM_LANG__ = ");
+    out.push_str(&serde_json::to_string(&i18n::system()).expect("serialize language"));
+    out.push_str(";\n");
+    out.reserve(
+        I18N_JS.len()
+            + BX_BRIDGE_JS.len()
+            + THE_BOX_CORE_JS.len()
+            + OVERLAY_UI_JS.len()
+            + 2 // Bridge and core separators.
+            + wrapped_bx.as_ref().map_or(0, |script| script.len() + 1),
+    );
+    out.push_str(I18N_JS);
     out.push_str(BX_BRIDGE_JS);
     out.push('\n');
     out.push_str(THE_BOX_CORE_JS);
     out.push('\n');
-    if include_bx {
-        if let Some(raw) = bx_cached_raw {
-            out.push_str(&bx_updater::wrap_better_xcloud_for_webview(raw));
-            out.push('\n');
-        }
+    if let Some(script) = wrapped_bx {
+        out.push_str(&script);
+        out.push('\n');
     }
     out.push_str(OVERLAY_UI_JS);
     out
@@ -363,12 +375,38 @@ fn apply_config_update(
     let old_low_latency = old_config.low_latency_flags;
 
     if let Err(err) = new_config.save() {
-        send_toast(webview, "error", format!("Error al guardar config: {err}"));
+        send_toast(
+            webview,
+            "error",
+            format!(
+                "{}: {err}",
+                tr(
+                    "Error al guardar config",
+                    "Could not save settings",
+                    "Erro ao salvar as configurações"
+                )
+            ),
+        );
         return;
     }
+    let language_changed = old_config.ui_language != new_config.ui_language;
     state.config = new_config;
+    if language_changed {
+        i18n::activate(state.config.ui_language);
+        if !state.bx_status.installed && !state.bx_status.updating {
+            state.bx_status = bx_updater::get_status(&config::scripts_dir());
+        }
+    }
     if announce_saved {
-        send_toast(webview, "info", "Configuración guardada");
+        send_toast(
+            webview,
+            "info",
+            tr(
+                "Configuración guardada",
+                "Settings saved",
+                "Configurações salvas",
+            ),
+        );
     }
 
     // Toggling only the stats HUD needs no reload, cookie reset or bundle
@@ -380,13 +418,26 @@ fn apply_config_update(
         return;
     }
 
+    // Changing the interface should never navigate or interrupt a session.
+    old_without_hud.ui_language = state.config.ui_language;
+    if old_without_hud == state.config {
+        let bundle = build_document_bundle(&state.config, state.bx_cached_raw.as_deref());
+        net_controller.set_document_bundle_then(&bundle, None);
+        send_host_event(webview, &state.sync_event());
+        return;
+    }
+
     if state.config.bypass_country == crate::config::BypassCountry::Custom
         && state.config.resolved_bypass_ip().is_none()
     {
         send_toast(
             webview,
             "warn",
-            "IP de bypass personalizada inválida: bypass desactivado.",
+            tr(
+                "IP de bypass personalizada inválida: bypass desactivado.",
+                "Invalid custom IP. Country override disabled.",
+                "IP personalizado inválido. Substituição de país desativada.",
+            ),
         );
     }
 
@@ -462,7 +513,11 @@ fn apply_config_update(
         send_toast(
             webview,
             "warn",
-            "Los flags GPU de WebView2 requieren reiniciar la app para aplicarse.",
+            tr(
+                "Los flags GPU de WebView2 requieren reiniciar la app para aplicarse.",
+                "Restart The Box to apply the WebView2 GPU settings.",
+                "Reinicie o The Box para aplicar as opções de GPU do WebView2.",
+            ),
         );
     }
 }
@@ -515,6 +570,7 @@ fn main() {
     config::migrate_legacy_data_dir();
 
     let initial_config = AppConfig::load();
+    i18n::activate(initial_config.ui_language);
     win_opt::apply_process_priority(initial_config.process_priority);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -525,7 +581,16 @@ fn main() {
         .with_inner_size(LogicalSize::new(1280.0, 720.0))
         .with_min_inner_size(LogicalSize::new(800.0, 500.0))
         .build(&event_loop)
-        .expect("No se pudo crear la ventana principal");
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}: {err}",
+                tr(
+                    "No se pudo crear la ventana principal",
+                    "Could not create the main window",
+                    "Não foi possível criar a janela principal",
+                )
+            )
+        });
 
     if initial_config.start_fullscreen {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -535,7 +600,7 @@ fn main() {
     let chromium_args = webview_net::build_chromium_args(initial_config.low_latency_flags);
 
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(SPLASH_HTML)
+        .with_html(i18n::splash(SPLASH_HTML))
         .with_additional_browser_args(chromium_args)
         .with_devtools(cfg!(debug_assertions))
         .with_background_color((15, 17, 21, 255))
@@ -554,7 +619,16 @@ fn main() {
             }
         })
         .build(&window)
-        .expect("No se pudo inicializar WebView2");
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}: {err}",
+                tr(
+                    "No se pudo inicializar WebView2",
+                    "Could not start WebView2",
+                    "Não foi possível iniciar o WebView2",
+                )
+            )
+        });
 
     let classic_migration_generation = Arc::new(AtomicU64::new(0));
     let redirect_proxy = proxy.clone();
@@ -586,7 +660,16 @@ fn main() {
             }
         }),
     )
-    .expect("No se pudieron registrar los hooks nativos de WebView2");
+    .unwrap_or_else(|err| {
+        panic!(
+            "{}: {err}",
+            tr(
+                "No se pudieron registrar los hooks nativos de WebView2",
+                "Could not register native WebView2 hooks",
+                "Não foi possível registrar os hooks nativos do WebView2",
+            )
+        )
+    });
 
     // Declared AFTER `net_controller` on purpose: Rust drops locals in reverse
     // declaration order, so the gamepad thread stops before the shared buffer
@@ -653,7 +736,14 @@ fn main() {
     let app_tray = match AppTray::new(automatic) {
         Ok(tray) => Some(tray),
         Err(err) => {
-            state.startup_notice = Some(format!("No se pudo crear la bandeja: {err}"));
+            state.startup_notice = Some(format!(
+                "{}: {err}",
+                tr(
+                    "No se pudo crear la bandeja",
+                    "Could not create the tray menu",
+                    "Não foi possível criar o menu da bandeja"
+                )
+            ));
             None
         }
     };
@@ -786,6 +876,7 @@ fn main() {
                             spawn_memory_measure(&mut state, proxy.clone());
                         }
                         IpcRequest::UpdateConfig { config, reload } => {
+                            let previous = state.config.ui_language;
                             apply_config_update(
                                 &mut state,
                                 config,
@@ -799,6 +890,11 @@ fn main() {
                                 &mut net_controller,
                                 &proxy,
                             );
+                            if previous != state.config.ui_language {
+                                if let Some(tray) = &app_tray {
+                                    tray.refresh_language();
+                                }
+                            }
                             if !state.config.enable_vibration {
                                 gamepad_bridge.stop_all_rumble();
                             }
@@ -834,7 +930,15 @@ fn main() {
                                 classic_migration_generation.fetch_add(1, Ordering::SeqCst);
                                 let _ = webview.load_url(&url);
                             } else {
-                                send_toast(&webview, "warn", "URL bloqueada por seguridad");
+                                send_toast(
+                                    &webview,
+                                    "warn",
+                                    tr(
+                                        "URL bloqueada por seguridad",
+                                        "URL blocked for security reasons",
+                                        "URL bloqueada por segurança",
+                                    ),
+                                );
                             }
                         }
                         IpcRequest::SaveScreenshot { name, data_base64 } => {
@@ -842,7 +946,11 @@ fn main() {
                                 send_toast(
                                     &webview,
                                     "warn",
-                                    "Captura rechazada: excede el límite de 32 MB",
+                                    tr(
+                                        "Captura rechazada: excede el límite de 32 MB",
+                                        "Screenshot exceeds the 32 MB limit",
+                                        "A captura excede o limite de 32 MB",
+                                    ),
                                 );
                                 return;
                             }
@@ -856,20 +964,46 @@ fn main() {
                                         Ok(()) => send_toast(
                                             &webview,
                                             "info",
-                                            format!("Captura guardada: {}", path.display()),
+                                            format!(
+                                                "{}: {}",
+                                                tr(
+                                                    "Captura guardada",
+                                                    "Screenshot saved",
+                                                    "Captura salva"
+                                                ),
+                                                path.display()
+                                            ),
                                         ),
                                         Err(err) => send_toast(
                                             &webview,
                                             "error",
-                                            format!("Error al guardar captura: {err}"),
+                                            format!(
+                                                "{}: {err}",
+                                                tr(
+                                                    "Error al guardar captura",
+                                                    "Could not save screenshot",
+                                                    "Erro ao salvar a captura"
+                                                )
+                                            ),
                                         ),
                                     }
                                 }
-                                Ok(_) => send_toast(&webview, "warn", "Captura vacía"),
+                                Ok(_) => send_toast(
+                                    &webview,
+                                    "warn",
+                                    tr("Captura vacía", "Empty screenshot", "Captura vazia"),
+                                ),
                                 Err(err) => send_toast(
                                     &webview,
                                     "error",
-                                    format!("Captura inválida: {err}"),
+                                    format!(
+                                        "{}: {err}",
+                                        tr(
+                                            "Captura inválida",
+                                            "Invalid screenshot",
+                                            "Captura inválida"
+                                        )
+                                    ),
                                 ),
                             }
                         }
@@ -950,10 +1084,40 @@ fn main() {
                         return;
                     }
                     match result.and_then(|item| item.map(app_update::finish).transpose()) {
-                        Ok(Some(version)) => send_toast(&webview, "info", format!("The Box {version} instalado. Se activará al volver a abrir la aplicación.")),
+                        Ok(Some(version)) => send_toast(
+                            &webview,
+                            "info",
+                            format!(
+                                "The Box {version} · {}",
+                                tr(
+                                    "Instalado. Se activará al volver a abrir la aplicación.",
+                                    "Installed. Restart the app to use it.",
+                                    "Instalado. Reabra o aplicativo para usar a nova versão."
+                                )
+                            ),
+                        ),
                         Ok(None) if silent => {}
-                        Ok(None) => send_toast(&webview, "info", "The Box está al día"),
-                        Err(err) => send_toast(&webview, "error", format!("No se pudo actualizar The Box: {err}")),
+                        Ok(None) => send_toast(
+                            &webview,
+                            "info",
+                            tr(
+                                "The Box está al día",
+                                "The Box is up to date",
+                                "O The Box está atualizado",
+                            ),
+                        ),
+                        Err(err) => send_toast(
+                            &webview,
+                            "error",
+                            format!(
+                                "{}: {err}",
+                                tr(
+                                    "No se pudo actualizar The Box",
+                                    "Could not update The Box",
+                                    "Não foi possível atualizar o The Box"
+                                )
+                            ),
+                        ),
                     }
                 }
                 UserEvent::TrayMenu(menu_id) => {
@@ -1007,7 +1171,15 @@ fn main() {
                         TrayAction::UpdateApp => {
                             if !updating_app {
                                 updating_app = true;
-                                send_toast(&webview, "info", "Buscando actualizaciones de The Box…");
+                                send_toast(
+                                    &webview,
+                                    "info",
+                                    tr(
+                                        "Buscando actualizaciones de The Box…",
+                                        "Checking for The Box updates…",
+                                        "Procurando atualizações do The Box…",
+                                    ),
+                                );
                                 download_update(proxy.clone());
                             }
                         }
@@ -1021,7 +1193,18 @@ fn main() {
                                 };
                                 if let Err(error) = saved {
                                     tray.auto_updates.set_checked(update_flag.is_file());
-                                    send_toast(&webview, "error", format!("No se pudo guardar la preferencia: {error}"));
+                                    send_toast(
+                                        &webview,
+                                        "error",
+                                        format!(
+                                            "{}: {error}",
+                                            tr(
+                                                "No se pudo guardar la preferencia",
+                                                "Could not save preference",
+                                                "Não foi possível salvar a preferência"
+                                            )
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -1079,7 +1262,11 @@ fn main() {
                                 status: state.bx_status.clone(),
                             },
                         );
-                        send_toast(&webview, "info", format!("Better xCloud {ver} listo"));
+                        send_toast(
+                            &webview,
+                            "info",
+                            format!("Better xCloud {ver} · {}", tr("Listo", "Ready", "Pronto")),
+                        );
                     }
                     Err(err) => {
                         state.bx_status.updating = false;
@@ -1109,11 +1296,21 @@ fn main() {
                     if notify {
                         let msg = if trimmed_root {
                             format!(
-                                "RAM optimizada · uso actual: {:.0} MB",
+                                "{}: {:.0} MB",
+                                tr(
+                                    "RAM optimizada · uso actual",
+                                    "Memory trimmed · current usage",
+                                    "RAM otimizada · uso atual"
+                                ),
                                 state.last_memory.total_mb
                             )
                         } else {
-                            "Se intentó liberar RAM del árbol de procesos".to_string()
+                            tr(
+                                "Se intentó liberar RAM del árbol de procesos",
+                                "Tried to free memory across app processes",
+                                "Tentativa de liberar memória dos processos do aplicativo",
+                            )
+                            .to_string()
                         };
                         send_toast(&webview, "info", msg);
                     }

@@ -5,6 +5,7 @@
 //! `X-Forwarded-For` header on login requests, and manage document-created
 //! init scripts used by the application.
 
+use crate::i18n::tr;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -629,8 +630,16 @@ pub fn attach_webview2_hooks(
 ) -> Result<WebViewNetController, String> {
     let core = WebViewExtWindows::webview(webview);
 
-    let settings = unsafe { core.Settings() }
-        .map_err(|error| format!("No se pudieron leer los ajustes de WebView2: {error}"))?;
+    let settings = unsafe { core.Settings() }.map_err(|error| {
+        format!(
+            "{}: {error}",
+            tr(
+                "No se pudieron leer los ajustes de WebView2",
+                "Could not read WebView2 settings",
+                "Não foi possível ler as configurações do WebView2"
+            )
+        )
+    })?;
 
     unsafe {
         let _ = settings.SetIsStatusBarEnabled(false);
@@ -702,7 +711,16 @@ pub fn attach_webview2_hooks(
     let environment = unsafe {
         core.cast::<ICoreWebView2_2>()
             .and_then(|webview2| webview2.Environment())
-            .map_err(|error| format!("No se pudo obtener el entorno de WebView2: {error}"))?
+            .map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    tr(
+                        "No se pudo obtener el entorno de WebView2",
+                        "Could not access the WebView2 environment",
+                        "Não foi possível acessar o ambiente do WebView2"
+                    )
+                )
+            })?
     };
 
     unsafe {
@@ -812,7 +830,16 @@ pub fn attach_webview2_hooks(
             })),
             &mut 0i64,
         )
-        .map_err(|error| format!("No se pudo registrar WebResourceRequested: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                tr(
+                    "No se pudo registrar WebResourceRequested",
+                    "Could not register WebResourceRequested",
+                    "Não foi possível registrar WebResourceRequested"
+                )
+            )
+        })?;
 
         core.add_PermissionRequested(
             &PermissionRequestedEventHandler::create(Box::new(|_sender, args| {
@@ -842,7 +869,16 @@ pub fn attach_webview2_hooks(
             })),
             &mut 0i64,
         )
-        .map_err(|error| format!("No se pudo registrar PermissionRequested: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                tr(
+                    "No se pudo registrar PermissionRequested",
+                    "Could not register PermissionRequested",
+                    "Não foi possível registrar PermissionRequested"
+                )
+            )
+        })?;
 
         // Native classic-portal guard: Microsoft intermittently bounces
         // `www.xbox.com/play` back to `play.xbox.com` (307, then a service-
@@ -907,7 +943,16 @@ pub fn attach_webview2_hooks(
             })),
             &mut 0i64,
         )
-        .map_err(|error| format!("No se pudo registrar NavigationStarting: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                tr(
+                    "No se pudo registrar NavigationStarting",
+                    "Could not register NavigationStarting",
+                    "Não foi possível registrar NavigationStarting"
+                )
+            )
+        })?;
     }
 
     let gamepad_shm = create_gamepad_shared_buffer(&core);
@@ -943,7 +988,16 @@ fn add_filter(
         unsafe { core.AddWebResourceRequestedFilter(&filter, context) }
     };
 
-    result.map_err(|error| format!("No se pudo registrar el filtro de red: {error}"))
+    result.map_err(|error| {
+        format!(
+            "{}: {error}",
+            tr(
+                "No se pudo registrar el filtro de red",
+                "Could not register network filter",
+                "Não foi possível registrar o filtro de rede"
+            )
+        )
+    })
 }
 
 #[cfg(test)]

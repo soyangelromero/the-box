@@ -16,7 +16,7 @@ On Windows 10 or 11 (x64), install the following tools.
 - Rust stable (MSVC toolchain, 1.80+)
 - Visual Studio 2022 Build Tools with **Desktop development with C++**
 - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
-- Node.js 20+ for JavaScript syntax checks
+- Node.js 20+ for JavaScript checks and tests
 
 ```powershell
 cargo run            # debug build with WebView2 DevTools enabled
@@ -30,11 +30,15 @@ Run these checks from the repository root before opening a pull request.
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+node --check assets/js/i18n.js
 node --check assets/js/bx_bridge.js
 node --check assets/js/the_box_core.js
 node --check assets/js/overlay_ui.js
+npm install --prefix "$env:TEMP/the-box-js-tests" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
+$env:NODE_PATH = "$env:TEMP/the-box-js-tests/node_modules"
+node --test tests/navigation.test.cjs tests/panel.test.cjs tests/network.test.cjs
 ```
 
 Please keep the code formatted with `cargo fmt` and do not silence clippy warnings without a comment explaining why.
@@ -46,7 +50,7 @@ Please keep the code formatted with `cargo fmt` and do not silence clippy warnin
 - Never log, persist or transmit Microsoft tokens outside the WebView2 profile.
 - Optional features must be best-effort and must never bring the stream down.
 - Add unit tests for pure logic (URL validation, configuration parsing, header formatting, region selection).
-- Keep user-facing strings in Spanish (the existing UI language) and code comments/documentation in English.
+- Provide Spanish, English and Brazilian Portuguese translations for user-facing strings. Write code comments and documentation in English.
 
 ## Commit and pull request messages
 

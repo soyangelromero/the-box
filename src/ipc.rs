@@ -1,6 +1,7 @@
 //! Bridge types exchanged between the Rust host and the injected webview
 //! scripts.
 
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
@@ -236,7 +237,15 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'/' => 63,
             b'=' => break,
             other => {
-                return Err(format!("carácter base64 inválido: '{}'", other as char));
+                return Err(format!(
+                    "{}: '{}'",
+                    tr(
+                        "carácter base64 inválido",
+                        "Invalid base64 character",
+                        "Caractere base64 inválido"
+                    ),
+                    other as char
+                ));
             }
         };
 

@@ -4,6 +4,7 @@
 //! executable has no external image dependency. Menu identifiers are mapped
 //! back to [`TrayAction`] values for the event loop.
 
+use crate::i18n::tr;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -34,59 +35,91 @@ pub enum TrayAction {
     Quit,
 }
 
-const MENU_ENTRIES: &[(&str, &str, TrayAction)] = &[
-    (
-        "toggle-window",
-        "Mostrar / ocultar ventana",
-        TrayAction::ToggleWindow,
-    ),
-    (
-        "toggle-panel",
-        "Mostrar / ocultar panel",
-        TrayAction::TogglePanel,
-    ),
-    (
-        "switch-play",
-        "Modo Play (Xbox Cloud)",
-        TrayAction::SwitchToPlayXbox,
-    ),
-    (
-        "switch-classic-bx",
-        "Modo clásico (Better xCloud)",
-        TrayAction::SwitchToClassicBx,
-    ),
-    (
-        "toggle-fullscreen",
-        "Pantalla completa",
-        TrayAction::ToggleFullscreen,
-    ),
-    ("trim-memory", "Liberar memoria", TrayAction::TrimMemory),
-    ("reload", "Recargar", TrayAction::Reload),
-    (
-        "update-app",
-        "Actualizar The Box desde GitHub",
-        TrayAction::UpdateApp,
-    ),
-    ("quit", "Salir", TrayAction::Quit),
-];
+fn menu_entries() -> [(&'static str, &'static str, TrayAction); 9] {
+    [
+        (
+            "toggle-window",
+            tr(
+                "Mostrar / ocultar ventana",
+                "Show / hide window",
+                "Mostrar / ocultar janela",
+            ),
+            TrayAction::ToggleWindow,
+        ),
+        (
+            "toggle-panel",
+            tr(
+                "Mostrar / ocultar panel",
+                "Show / hide panel",
+                "Mostrar / ocultar painel",
+            ),
+            TrayAction::TogglePanel,
+        ),
+        (
+            "switch-play",
+            tr(
+                "Modo Play (Xbox Cloud)",
+                "Play mode (Xbox Cloud)",
+                "Modo Play (Xbox Cloud)",
+            ),
+            TrayAction::SwitchToPlayXbox,
+        ),
+        (
+            "switch-classic-bx",
+            tr(
+                "Modo clásico (Better xCloud)",
+                "Classic mode (Better xCloud)",
+                "Modo clássico (Better xCloud)",
+            ),
+            TrayAction::SwitchToClassicBx,
+        ),
+        (
+            "toggle-fullscreen",
+            tr("Pantalla completa", "Fullscreen", "Tela cheia"),
+            TrayAction::ToggleFullscreen,
+        ),
+        (
+            "trim-memory",
+            tr("Liberar memoria", "Free memory", "Liberar memória"),
+            TrayAction::TrimMemory,
+        ),
+        (
+            "reload",
+            tr("Recargar", "Reload", "Recarregar"),
+            TrayAction::Reload,
+        ),
+        (
+            "update-app",
+            tr(
+                "Actualizar The Box desde GitHub",
+                "Update The Box from GitHub",
+                "Atualizar o The Box pelo GitHub",
+            ),
+            TrayAction::UpdateApp,
+        ),
+        ("quit", tr("Salir", "Quit", "Sair"), TrayAction::Quit),
+    ]
+}
 
 /// Owns the tray icon, its menu and the identifier-to-action mapping.
 pub struct AppTray {
     _tray: TrayIcon,
     pub auto_updates: CheckMenuItem,
     _menu: Menu,
+    items: Vec<MenuItem>,
     entries: Vec<(MenuId, TrayAction)>,
 }
 
 impl AppTray {
-    /// Creates the tray icon and its Spanish context menu.
+    /// Creates the tray icon and its localized context menu.
     pub fn new(auto_update: bool) -> Result<Self, String> {
         let icon = build_icon()?;
+        let labels = menu_entries();
 
-        let mut menu_items = Vec::with_capacity(MENU_ENTRIES.len());
-        let mut entries = Vec::with_capacity(MENU_ENTRIES.len());
+        let mut menu_items = Vec::with_capacity(labels.len());
+        let mut entries = Vec::with_capacity(labels.len());
 
-        for (id, label, action) in MENU_ENTRIES {
+        for (id, label, action) in &labels {
             let menu_id = MenuId::new(id);
             let item = MenuItem::with_id(menu_id.clone(), label, true, None);
 
@@ -98,7 +131,11 @@ impl AppTray {
         let auto_id = MenuId::new("auto-update-app");
         let auto_updates = CheckMenuItem::with_id(
             auto_id.clone(),
-            "Actualizar The Box al iniciar",
+            tr(
+                "Actualizar The Box al iniciar",
+                "Update The Box at startup",
+                "Atualizar o The Box ao iniciar",
+            ),
             true,
             auto_update,
             None,
@@ -109,15 +146,31 @@ impl AppTray {
         for (index, item) in menu_items.iter().enumerate() {
             // Visually split navigation, stream mode and utility actions.
             if index == 5 {
-                menu.append(&separator)
-                    .map_err(|error| format!("No se pudo crear el menú: {error}"))?;
+                menu.append(&separator).map_err(|error| {
+                    format!(
+                        "{}: {error}",
+                        tr(
+                            "No se pudo crear el menú",
+                            "Could not create menu",
+                            "Não foi possível criar o menu"
+                        )
+                    )
+                })?;
             }
 
-            if index == MENU_ENTRIES.len() - 1 {
+            if index == labels.len() - 1 {
                 menu.append(&auto_updates).map_err(|e| e.to_string())?;
             }
-            menu.append(item)
-                .map_err(|error| format!("No se pudo crear el menú: {error}"))?;
+            menu.append(item).map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    tr(
+                        "No se pudo crear el menú",
+                        "Could not create menu",
+                        "Não foi possível criar o menu"
+                    )
+                )
+            })?;
         }
 
         let tray = TrayIconBuilder::new()
@@ -125,14 +178,35 @@ impl AppTray {
             .with_icon(icon)
             .with_menu(Box::new(menu.clone()))
             .build()
-            .map_err(|error| format!("No se pudo crear el icono de bandeja: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    tr(
+                        "No se pudo crear el icono de bandeja",
+                        "Could not create tray icon",
+                        "Não foi possível criar o ícone da bandeja"
+                    )
+                )
+            })?;
 
         Ok(Self {
             _tray: tray,
             auto_updates,
             _menu: menu,
+            items: menu_items,
             entries,
         })
+    }
+
+    pub fn refresh_language(&self) {
+        for (item, (_, label, _)) in self.items.iter().zip(menu_entries()) {
+            item.set_text(label);
+        }
+        self.auto_updates.set_text(tr(
+            "Actualizar The Box al iniciar",
+            "Update The Box at startup",
+            "Atualizar o The Box ao iniciar",
+        ));
     }
 
     /// Maps a menu identifier emitted by `tray_icon` to its action.
@@ -147,7 +221,12 @@ impl AppTray {
 /// Generates a 32x32 RGBA icon: Xbox-green disc with a white play triangle.
 fn build_icon() -> Result<Icon, String> {
     let rgba = icon_rgba();
-    Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).map_err(|error| format!("Icono inválido: {error}"))
+    Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).map_err(|error| {
+        format!(
+            "{}: {error}",
+            tr("Icono inválido", "Invalid icon", "Ícone inválido")
+        )
+    })
 }
 
 /// Renders the tray icon pixels as a flat RGBA buffer.

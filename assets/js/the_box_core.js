@@ -4,7 +4,7 @@
  *
  * Installs fetch / XHR / RTCPeerConnection hooks only on Xbox web hosts.
  * When Better xCloud owns the session (classic mode + __THE_BOX_BX_ACTIVE__)
- * every hook passes straight through to the native implementation.
+ * request and SDP hooks pass straight through to the native implementation.
  *
  * Features:
  *  - JS telemetry blocker
@@ -37,6 +37,7 @@
   if (HOST !== 'play.xbox.com' && HOST !== 'www.xbox.com') return;
   if (window.__THE_BOX_CORE_INSTALLED__) return;
   window.__THE_BOX_CORE_INSTALLED__ = true;
+  var tr = window.__THE_BOX_I18N__.text;
 
   var CONFIG = window.__THE_BOX_CONFIG__;
   if (!CONFIG || typeof CONFIG !== 'object') {
@@ -1431,7 +1432,10 @@
   /* ------------------------------------------------------------------ *
    * SDP / RTCPeerConnection hook                                        *
    * ------------------------------------------------------------------ */
-  var statsSamples = new Map();
+  var statsSamples = new WeakMap();
+  var ICE_DISCONNECT_GRACE_MS = 3000;
+  var ICE_RECOVERY_TIMEOUT_MS = 20000;
+  var ICE_RETRY_DELAYS_MS = [2000, 4000];
 
   function patchSdp(sdp, cfg) {
     if (typeof sdp !== 'string' || !sdp) return sdp;
@@ -1540,88 +1544,163 @@
       window.__THE_BOX_PCS__ = liveSet;
     }
     var connectedSet = new Set();
-    var streamReportedActive = false;
-    var disconnectTimers = new Map();
+    var recoveries = new Map();
+    var networkOnline = navigator.onLine !== false;
 
     streamConnectionProbe = function () {
       return connectedSet.size > 0;
     };
 
-    function clearDisconnectTimer(pc) {
-      var timer = disconnectTimers.get(pc);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        disconnectTimers.delete(pc);
-      }
+    function emitRecovery(state) {
+      window.dispatchEvent(new CustomEvent('the-box:recovery', { detail: { state: state } }));
     }
 
-    function removePeerConnection(pc) {
-      liveSet.delete(pc);
-      connectedSet.delete(pc);
-      try {
-        statsSamples.delete(pc);
-      } catch (e) {
-        /* ignore */
+    function stopRetry(recovery) {
+      clearTimeout(recovery.retryTimer);
+      recovery.retryTimer = null;
+    }
+
+    function stopRecovery(pc) {
+      var recovery = recoveries.get(pc);
+      if (!recovery) return false;
+      stopRetry(recovery);
+      clearTimeout(recovery.expiryTimer);
+      recoveries.delete(pc);
+      return recoveries.size === 0;
+    }
+
+    function removePeerConnection(pc, expired) {
+      var recoveryEnded = stopRecovery(pc);
+      var wasLive = liveSet.delete(pc);
+      var wasConnected = connectedSet.delete(pc);
+      statsSamples.delete(pc);
+      if (recoveryEnded) {
+        if (connectedSet.size > 0) emitRecovery('restored');
+        else if (expired) emitRecovery('expired');
       }
-      if (connectedSet.size === 0 && (streamReportedActive || liveSet.size === 0)) {
-        streamReportedActive = false;
+      if (connectedSet.size === 0 && (wasConnected || (wasLive && liveSet.size === 0))) {
         announceStreamInactive();
       }
     }
+
+    function peerState(pc) {
+      var connection = pc.connectionState;
+      var ice = pc.iceConnectionState;
+      if (isClosedPeer(pc)) return 'closed';
+      if (connection === 'failed' || ice === 'failed') return 'failed';
+      if (connection === 'disconnected' || ice === 'disconnected') return 'disconnected';
+      if (connection) return connection;
+      return ice === 'completed' ? 'connected' : ice;
+    }
+
+    function scheduleRetry(pc, recovery) {
+      if (!networkOnline || recovery.retryTimer !== null || typeof pc.restartIce !== 'function' ||
+          recovery.attempts > ICE_RETRY_DELAYS_MS.length) return;
+
+      recovery.retryTimer = setTimeout(function () {
+        recovery.retryTimer = null;
+        var state = peerState(pc);
+        if (state === 'closed' || state === 'connected' || performance.now() >= recovery.deadline) {
+          updatePeerConnection(pc);
+          return;
+        }
+        if (!networkOnline) return;
+        if ((state === 'failed' || state === 'disconnected') && pc.signalingState === 'stable') {
+          var delay = ICE_RETRY_DELAYS_MS[recovery.attempts] || 0;
+          recovery.attempts++;
+          recovery.nextAttemptAt = performance.now() + delay;
+          try {
+            // The portal owns negotiation and SDP exchange after this request.
+            pc.restartIce();
+          } catch (e) {
+            /* Keep the same bounded retry schedule if the request fails. */
+          }
+        } else {
+          recovery.nextAttemptAt = performance.now() + 1000;
+        }
+        if (recoveries.get(pc) === recovery) scheduleRetry(pc, recovery);
+      }, Math.max(0, recovery.nextAttemptAt - performance.now()));
+    }
+
+    function updatePeerConnection(pc, deadlineReached) {
+      var state = peerState(pc);
+      if (state === 'closed') {
+        removePeerConnection(pc, false);
+        return;
+      }
+      if (state === 'connected' && networkOnline) {
+        liveSet.add(pc);
+        connectedSet.add(pc);
+        var recoveryEnded = stopRecovery(pc);
+        var streamMode = remoteSession || /\/(?:remoteplay|consoles\/launch)(?:\/|$)/i.test(location.pathname)
+          ? 'remote_play'
+          : 'xcloud';
+        announceStreamActive(streamMode);
+        if (recoveryEnded) emitRecovery('restored');
+        return;
+      }
+      if (!connectedSet.has(pc)) {
+        if (state === 'failed') removePeerConnection(pc, false);
+        return;
+      }
+
+      var recovery = recoveries.get(pc);
+      if (!recovery) {
+        if (networkOnline && state !== 'failed' && state !== 'disconnected') return;
+        var now = performance.now();
+        recovery = {
+          attempts: 0,
+          deadline: now + ICE_RECOVERY_TIMEOUT_MS,
+          nextAttemptAt: now + (networkOnline && state === 'disconnected' ? ICE_DISCONNECT_GRACE_MS : 0),
+          retryTimer: null,
+          expiryTimer: setTimeout(function () { updatePeerConnection(pc, true); }, ICE_RECOVERY_TIMEOUT_MS)
+        };
+        recoveries.set(pc, recovery);
+        if (recoveries.size === 1) emitRecovery('retrying');
+      }
+      if (recoveries.get(pc) !== recovery) return;
+      if (deadlineReached === true || performance.now() >= recovery.deadline) {
+        removePeerConnection(pc, true);
+      } else if (networkOnline) {
+        scheduleRetry(pc, recovery);
+      } else {
+        stopRetry(recovery);
+      }
+    }
+
+    window.addEventListener('offline', function () {
+      networkOnline = false;
+      connectedSet.forEach(function (pc) { updatePeerConnection(pc); });
+    });
+    window.addEventListener('online', function () {
+      networkOnline = true;
+      connectedSet.forEach(function (pc) { updatePeerConnection(pc); });
+    });
 
     function TheBoxPeerConnection() {
       var pc = new Native(...arguments);
       liveSet.add(pc);
 
       function onConnectionStateChange() {
-        var state = pc.connectionState;
-        if (state === 'connected') {
-          clearDisconnectTimer(pc);
-          clearStreamWatchdog();
-          liveSet.add(pc);
-          connectedSet.add(pc);
-          if (!streamReportedActive) {
-            streamReportedActive = true;
-            var pLower = String(location.pathname || '').toLowerCase();
-            var streamMode =
-              pLower.indexOf('/consoles/launch/') >= 0 || pLower.indexOf('/remoteplay/') >= 0
-                ? 'remote_play'
-                : 'xcloud';
-            announceStreamActive(streamMode);
-          }
-          return;
-        }
-        if (state === 'disconnected') {
-          /* Media transport blips are common: give ICE a short grace window
-           * before tearing down the stream state. */
-          if (disconnectTimers.has(pc)) return;
-          var graceTimer = setTimeout(function () {
-            disconnectTimers.delete(pc);
-            try {
-              if (pc.connectionState !== 'disconnected') return;
-            } catch (e) {
-              /* ignore state read error */
-            }
-            removePeerConnection(pc);
-          }, 3000);
-          disconnectTimers.set(pc, graceTimer);
-          return;
-        }
-        if (state === 'closed' || state === 'failed') {
-          clearDisconnectTimer(pc);
-          clearStreamWatchdog();
-          removePeerConnection(pc);
-        }
+        updatePeerConnection(pc);
+        if (peerState(pc) !== 'closed') return;
+        pc.removeEventListener('connectionstatechange', onConnectionStateChange);
+        pc.removeEventListener('iceconnectionstatechange', onConnectionStateChange);
       }
 
-      try {
-        pc.addEventListener('connectionstatechange', onConnectionStateChange);
-      } catch (e) {
-        /* older implementation */
+      pc.addEventListener('connectionstatechange', onConnectionStateChange);
+      pc.addEventListener('iceconnectionstatechange', onConnectionStateChange);
+      // A local close() need not dispatch a connection-state event.
+      var nativeClose = pc.close;
+      if (typeof nativeClose === 'function') {
+        pc.close = function () {
+          var result = nativeClose.apply(this, arguments);
+          if (this === pc) onConnectionStateChange();
+          return result;
+        };
       }
 
-      /* Better xCloud owns the session: keep the passive stats/pill tracking but
-       * hand back a pristine peer connection with untouched SDP hooks. */
+      /* Better xCloud owns SDP, including negotiation after an ICE restart. */
       if (bxActive()) return pc;
 
       var nativeSetLocal = pc.setLocalDescription;
@@ -1683,13 +1762,28 @@
   }
 
   /* Stats collection is pull-only: the overlay HUD calls it while visible. */
-  window.__THE_BOX_GET_STATS__ = async function () {
+  var pendingStats = null;
+  window.__THE_BOX_GET_STATS__ = function () {
+    if (!pendingStats) {
+      pendingStats = Promise.resolve().then(collectStats).finally(function () {
+        pendingStats = null;
+      });
+    }
+    return pendingStats;
+  };
+
+  function isClosedPeer(pc) {
+    return pc.connectionState === 'closed' || pc.iceConnectionState === 'closed' || pc.signalingState === 'closed';
+  }
+
+  async function collectStats() {
     var out = {
       active: false,
       fps: 0,
       bitrate_kbps: 0,
       rtt_ms: null,
       packets_lost: 0,
+      loss_pct: null,
       jitter_ms: null,
       frames_decoded: 0,
       frames_dropped: 0,
@@ -1701,57 +1795,53 @@
     var set = window.__THE_BOX_PCS__;
     if (!(set instanceof Set) || set.size === 0) return out;
 
-    var now =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
-    var pcs = [];
+    var pcs = Array.from(set);
     var nominatedRtt = null;
     var succeededRtt = null;
-    set.forEach(function (pc) {
-      if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
-        set.delete(pc);
-        try {
-          statsSamples.delete(pc);
-        } catch (e) {
-          /* ignore */
-        }
-        return;
-      }
-      pcs.push(pc);
-    });
-    if (pcs.length === 0) return out;
-    out.active = true;
 
     for (var i = 0; i < pcs.length; i++) {
       var pc = pcs[i];
-      var report;
+      if (!set.has(pc) || isClosedPeer(pc)) continue;
+      var report = null;
       try {
         report = await pc.getStats();
       } catch (e) {
-        continue;
+        /* The connection can be active before stats are available. */
       }
-      var flowSamples = statsSamples.get(pc);
-      if (!flowSamples) {
-        flowSamples = new Map();
-        statsSamples.set(pc, flowSamples);
-      }
+      if (!set.has(pc) || isClosedPeer(pc)) continue;
+      out.active = true;
+      if (!report) continue;
+      var now = performance.now();
+      var previousSamples = statsSamples.get(pc);
+      var flowSamples = new Map();
       var flows = [];
       report.forEach(function (stat) {
         if (stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video')) {
           /* Ignore inactive video streams that have not decoded anything yet. */
-          if (!stat.bytesReceived && !stat.framesDecoded && !stat.framesPerSecond) return;
-          var flowId = stat.id !== undefined && stat.id !== null ? String(stat.id) : 'video';
+          if (!stat.bytesReceived && !stat.framesDecoded && !stat.framesPerSecond && !stat.packetsReceived) return;
+          var flowId = stat.id ?? stat.ssrc;
+          var prev = flowId != null && previousSamples ? previousSamples.get(flowId) : null;
+          if (prev && prev.ssrc !== stat.ssrc) prev = null;
+          var bytes = Number.isFinite(stat.bytesReceived) ? stat.bytesReceived : null;
+          var lost = Number.isFinite(stat.packetsLost) ? stat.packetsLost : null;
+          var received = Number.isFinite(stat.packetsReceived) ? stat.packetsReceived : null;
           var bitrate = null;
-          if (typeof stat.bytesReceived === 'number') {
-            var prev = flowSamples.get(flowId);
-            if (prev) {
-              var dt = (now - prev.timestamp) / 1000;
-              if (dt > 0 && stat.bytesReceived >= prev.bytes) {
-                bitrate = Math.round(((stat.bytesReceived - prev.bytes) * 8) / 1000 / dt);
-              }
+          var loss = null;
+          if (prev) {
+            var dt = (now - prev.timestamp) / 1000;
+            var bytesReset = bytes !== null && prev.bytes !== null && bytes < prev.bytes;
+            if (dt > 0 && bytes !== null && prev.bytes !== null && !bytesReset) {
+              bitrate = Math.round(((bytes - prev.bytes) * 8) / 1000 / dt);
             }
-            flowSamples.set(flowId, { timestamp: now, bytes: stat.bytesReceived });
+            if (!bytesReset && lost !== null && received !== null && prev.lost !== null && prev.received !== null) {
+              var lostDelta = lost - prev.lost;
+              var receivedDelta = received - prev.received;
+              var total = lostDelta + receivedDelta;
+              if (lostDelta >= 0 && receivedDelta >= 0 && total > 0) loss = (lostDelta / total) * 100;
+            }
+          }
+          if (flowId != null) {
+            flowSamples.set(flowId, { timestamp: now, bytes: bytes, lost: lost, received: received, ssrc: stat.ssrc });
           }
           var isActive =
             stat.active === true ||
@@ -1775,7 +1865,8 @@
             framesPerSecond: typeof stat.framesPerSecond === 'number' ? stat.framesPerSecond : 0,
             framesDecoded: typeof stat.framesDecoded === 'number' ? stat.framesDecoded : 0,
             framesDropped: typeof stat.framesDropped === 'number' ? stat.framesDropped : 0,
-            packetsLost: typeof stat.packetsLost === 'number' ? stat.packetsLost : 0,
+            packetsLost: lost ?? 0,
+            lossPct: loss,
             jitter_ms: typeof stat.jitter === 'number' ? Math.round(stat.jitter * 1000) : null,
             width: typeof stat.frameWidth === 'number' ? stat.frameWidth : 0,
             height: typeof stat.frameHeight === 'number' ? stat.frameHeight : 0,
@@ -1792,6 +1883,7 @@
           }
         }
       });
+      statsSamples.set(pc, flowSamples);
 
       var activeFlow = null;
       var lastDataFlow = null;
@@ -1809,7 +1901,8 @@
         out.frames_decoded = metricsFlow.framesDecoded;
         out.frames_dropped = metricsFlow.framesDropped;
         out.packets_lost = metricsFlow.packetsLost;
-        if (metricsFlow.jitter_ms !== null) out.jitter_ms = metricsFlow.jitter_ms;
+        out.loss_pct = metricsFlow.lossPct;
+        out.jitter_ms = metricsFlow.jitter_ms;
         out.width = metricsFlow.width;
         out.height = metricsFlow.height;
         if (metricsFlow.codec) out.codec = metricsFlow.codec;
@@ -1819,7 +1912,7 @@
     out.rtt_ms = nominatedRtt !== null ? nominatedRtt : succeededRtt;
 
     return out;
-  };
+  }
 
   /* ------------------------------------------------------------------ *
    * Remote Play console discovery API                                   *
@@ -1957,7 +2050,7 @@
     },
 
     listConsoles: async function () {
-      if (!nativeFetch) return { ok: false, error: 'fetch no disponible' };
+      if (!nativeFetch) return { ok: false, error: tr('fetch') };
       var token;
       try {
         token = REMOTE_PLAY_API.findGssvToken();
@@ -1967,7 +2060,7 @@
       if (!token) {
         return {
           ok: false,
-          error: 'No se encontró un token GSSV. Inicia sesión en xbox.com y vuelve a intentarlo.'
+          error: tr('token')
         };
       }
 
@@ -1980,7 +2073,7 @@
         async function timedFetch(url, init) {
           var remaining = globalDeadline - Date.now();
           if (remaining <= 0) {
-            var expired = new Error('Tiempo de espera agotado');
+            var expired = new Error(tr('timeout'));
             expired.name = 'TimeoutError';
             throw expired;
           }
@@ -2005,7 +2098,7 @@
               } catch (e) {
                 /* ignore abort error */
               }
-              var err = new Error('Tiempo de espera agotado');
+              var err = new Error(tr('timeout'));
               err.name = 'TimeoutError';
               reject(err);
             }, timeoutMs);
@@ -2049,7 +2142,7 @@
         }
 
         if (!login.ok) {
-          return { ok: false, error: 'El inicio de sesión GSSV falló (HTTP ' + login.status + ').' };
+          return { ok: false, error: tr('login') + login.status + ').' };
         }
 
         var loginData = await login.json();
@@ -2101,14 +2194,14 @@
             ok: false,
             error:
               regionsAttempted > 0
-                ? 'No se pudo consultar ninguna región de Remote Play (' + regionsAttempted + ' intentada(s)).'
-                : 'No se pudieron obtener regiones de Remote Play.'
+                ? tr('failedRegions') + regionsAttempted + tr('attempts')
+                : tr('noRemoteRegions')
           };
         }
 
         return { ok: true, consoles: consoles };
       } catch (e) {
-        return { ok: false, error: String((e && e.message) || e || 'Error desconocido') };
+        return { ok: false, error: String((e && e.message) || e || tr('unknownError')) };
       }
     },
 

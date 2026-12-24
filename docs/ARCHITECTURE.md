@@ -27,6 +27,7 @@ flowchart LR
 | --- | --- |
 | [main.rs](../src/main.rs) | Window, event loop, startup, portal changes, IPC dispatch and shutdown. |
 | [config.rs](../src/config.rs) | Defaults, validation, paths and retryable migration of legacy data. |
+| [i18n.rs](../src/i18n.rs) | Windows display language lookup, native translations and splash rendering. |
 | [atomic_file.rs](../src/atomic_file.rs) | Shared temporary path and file replacement helpers for settings and the script cache. |
 | [ipc.rs](../src/ipc.rs) | Request and event types, configuration bootstrap, script escaping and screenshot decoding. |
 | [webview_net.rs](../src/webview_net.rs) | WebView2 hooks, request filters, redirect guard, document scripts, shared buffer and suspension. |
@@ -40,9 +41,10 @@ flowchart LR
 | Web asset | Responsibility |
 | --- | --- |
 | [splash.html](../assets/splash.html) | Local startup screen shown before navigation. |
+| [i18n.js](../assets/js/i18n.js) | Translations shared by the panel and Remote Play controls. |
 | [bx_bridge.js](../assets/js/bx_bridge.js) | Classic mode flags and window-close handling. Leaves userscript storage untouched. |
 | [the_box_core.js](../assets/js/the_box_core.js) | Fetch, XHR and WebRTC hooks, Remote Play discovery, stream state and gamepad API. |
-| [overlay_ui.js](../assets/js/overlay_ui.js) | Closed shadow root containing the panel, launcher, HUD and notifications. |
+| [overlay_ui.js](../assets/js/overlay_ui.js) | Closed shadow root containing the six-tab PC-style panel, launcher, HUD and notifications. |
 
 ## Startup and document lifetime
 
@@ -52,7 +54,7 @@ flowchart LR
 4. Rust registers the document-start bundle. The completion callback queues navigation to the configured portal. A 10-second watchdog retries navigation if the page has not reported readiness.
 5. On each `ready` message, Rust posts the controller buffer, requests a full input resync and sends `state_sync`. A background measurement refreshes memory statistics.
 
-**Bundle order matters.** Configuration runs first, followed by `bx_bridge.js`, `the_box_core.js`,
+**Bundle order matters.** Configuration and the resolved Windows language run first, followed by `i18n.js`, `bx_bridge.js`, `the_box_core.js`,
 the cached Better xCloud script in classic mode when available, and finally `overlay_ui.js`.
 The core captures the browser APIs before the userscript can wrap them.
 
@@ -73,7 +75,7 @@ A sliding limit of 12 redirects per 90 seconds lets navigation proceed if the lo
 - WebView2 applies `X-Forwarded-For` to selected portal and streaming authentication requests when a country override is active. Emerald also receives `Forwarded`. The native authentication filter excludes `xhome` hosts and classic mode, where Better xCloud or the JavaScript fallback handles login.
 - With telemetry blocking enabled, matching requests receive a local response. Modern mode allows Iris (`arc.msn.com`) because the home layout depends on it.
 - The region probe resolves each host and tries up to two addresses on TCP port 443, preferring IPv4. Each attempt has a 1,200 ms timeout. The panel can select the fastest response among discovered regions, falling back to the catalog before discovery. Changes remain pending until saved.
-- Remote Play retries specific console wake failures. The HUD samples live WebRTC statistics once per second while visible.
+- Remote Play retries specific console wake failures. The HUD and connection history share WebRTC statistics samples.
 
 ## Messages and settings
 
@@ -90,6 +92,12 @@ A failed write reports an error and leaves host state unchanged. A HUD-only chan
 sends a state sync immediately. Other changes refresh network settings and rebuild the
 document bundle before any requested reload. A change in the portal or effective URL locale
 takes precedence over a reload and navigates to the new target.
+
+The host resolves `ui_language: "auto"` from the Windows display language, with English as the fallback. The same preference drives the panel, tray menu and startup splash independently of the portal URL locale and stream locale. A change limited to app language and the HUD updates the live panel and refreshes the bundle for future documents without navigating.
+
+## Panel and localization
+
+`overlay_ui.js` renders the F9 panel in a closed shadow root with six tabs: **General**, **Video**, **Network**, **Controller**, **Remote Play** and **Performance**. Labels, row descriptions and key hints come from `i18n.js`, which is shared with Remote Play and follows `ui_language`. The panel adapts to the active engine: the native-only **Video** tab and region controls are hidden and skipped by keyboard and controller navigation while Better xCloud is active. Keyboard arrows, Home/End, Enter and Escape handle the menu; the controller poll runs only while the panel is open, neutralizes `navigator.getGamepads()` for the portal and releases input when closed. Reset and Save changes are part of the same row navigation.
 
 ## Controller transport
 
@@ -123,7 +131,8 @@ before the WebView2 buffer is released, clears sleep prevention and exits the ev
 ## Stream lifetime
 
 A 45-second launch watchdog clears a pending stream if no peer connects.
-A disconnected peer gets a three-second grace period before the core treats the loss as lasting.
+The core gives a transient disconnection a grace period before requesting an ICE restart. It limits recovery time and the number of `RTCPeerConnection.restartIce()` attempts. The portal must handle renegotiation for an ICE restart to take effect.
+**F9 → Performance** shows session history for RTT, jitter and packet loss percentage. Samples live in memory for the current session.
 Stream state drives the window title, sleep prevention and WebView2 helper priority.
 
 The host requests suspension only when hidden or minimized without an active stream.

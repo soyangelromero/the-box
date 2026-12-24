@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "The Box for Linux",
+  "version": "0.2.0.1",
+  "content_scripts": [{
+    "matches": ["https://play.xbox.com/*"],
+    "js": ["host.js", "i18n.js", "the_box_core.js", "overlay_ui.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  }]
+}

@@ -11,9 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added separate Remote Play bitrate and codec overrides, a fastest-region picker, controller navigation, decoder diagnostics, fullscreen startup and a reset action.
 - Added verified GitHub updates through the Windows tray, with optional automatic checks and installation at startup.
+- Added an app language setting under F9 for Spanish (`es`), English (`en`) and Brazilian Portuguese (`pt-BR`). The panel, Windows tray menu and startup splash follow the Windows display language by default, with an English fallback. Xbox portal and game language settings are independent.
+- Added bounded WebRTC reconnection attempts through `restartIce()`. Recovery depends on portal renegotiation.
+- Added in-memory session history for RTT, jitter and packet loss percentage under **F9 → Performance**.
 
 ### Changed
 
+- Redesigned the **F9** menu as a six-tab PC-style panel (**General**, **Video**, **Network**, **Controller**, **Remote Play** and **Performance**) with localized labels, row descriptions and key hints in Spanish, English and Brazilian Portuguese. **Video** is hidden while Better xCloud is active; keyboard arrows, Home/End, Enter, Escape and controller navigation adapt to visible tabs and rows, including Reset and Save, and input is released when the panel closes.
 - F9 now adapts to the active streaming engine. The Box no longer writes Better xCloud preferences or clamps the native bitrate when switching portals.
 - Region changes wait for Save. The launcher hides during a stream and panel saves avoid reloading an active game.
 

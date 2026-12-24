@@ -2,10 +2,21 @@
 
 [README](../README.md) / Configuration
 
-Press **F9** to edit settings. Save between sessions because applying a change can reload the portal.
-Selecting a region updates the draft. **Guardar cambios** applies the draft across tabs.
-**Restablecer** restores The Box defaults after confirmation. It leaves Better xCloud preferences and the native updater switch untouched.
-The HUD toggle saves immediately without reloading or applying pending edits.
+Press **F9** (or **Ctrl + Shift + X**) to open the panel and **Esc** to close it. It has six tabs: **General**, **Video**, **Network**, **Controller**, **Remote Play** and **Performance**. **Video** appears only when The Box manages streaming; while Better xCloud is active, that tab is hidden and skipped by keyboard and controller navigation.
+Move between rows with **↑/↓** (**↑** from the first row returns to the tab bar and **↓** from a tab enters its rows), change values or switch focused tabs with **←/→**, jump with **Home/End**, and activate with **Enter**. With a controller, **LB/RB** switch tabs, the **D-pad** moves and adjusts values, **A** selects and **B** closes. Text fields keep their normal cursor keys. **Reset** and **Save changes** are part of the same row navigation.
+
+Save between sessions because applying a change can reload the portal.
+Selecting a region updates the draft. **Save changes** applies the draft across tabs.
+**Reset** restores The Box defaults after confirmation. It leaves Better xCloud preferences and the native updater switch untouched.
+The HUD toggle under **F9 → Performance** (or **Ctrl + Shift + S**) saves immediately without reloading or applying pending edits.
+
+## App language
+
+Open **F9 → General → The Box language** to select **Automatic (Windows)**, Spanish, English or Brazilian Portuguese. The choice applies to The Box's panel, Windows tray menu and startup splash. Automatic uses the Windows display language, with English as the fallback for unsupported languages. Portal and game language are configured separately.
+
+| Key | Default | Accepted values |
+| --- | --- | --- |
+| `ui_language` | `"auto"` | `"auto"`, `"es"`, `"en"` or `"pt-BR"`. An unrecognized string uses `"auto"`. |
 
 ## Edit the file
 
@@ -32,7 +43,7 @@ Merge the keys into your existing file to keep other preferences.
 | Key | Default | Accepted values and effect |
 | --- | --- | --- |
 | `portal_mode` | `"play_xbox"` | `"play_xbox"` for the modern portal or `"classic_better_xcloud"` for the classic portal with Better xCloud. |
-| `site_locale` | `"es-ES"` | Portal URL locale, such as `"en-US"`. The panel stays in Spanish. |
+| `site_locale` | `"es-ES"` | Portal URL locale, such as `"en-US"`. |
 | `bypass_country` | `"us"` | `"off"`, `"us"`, `"br"`, `"jp"`, `"kr"`, `"pl"` or `"custom"`. Controls the country override on selected requests. |
 | `custom_bypass_ip` | `""` | Plain IPv4 or IPv6 address for `"custom"`. A hostname, a port or an invalid address disables the override. |
 | `preferred_region` | `"default"` | Let Xbox choose or request a [region ID](../src/regions.rs) such as `"EastUS"` or `"ChileCentral"` when offered. |
@@ -59,6 +70,7 @@ Changing the portal, site locale, bypass country or custom IP clears the previou
 | `remote_play_prefer_ipv6` | `false` | Prefer IPv6 connection candidates for Remote Play. |
 
 Resolution and bitrate are requests. Press **Ctrl + Shift + S** to see the actual incoming stream.
+In the panel, cloud video settings are under **F9 → Video** while The Box manages streaming. Better xCloud uses its own video controls, so **Video** is hidden when Better xCloud is active.
 
 ## Input and performance
 
@@ -78,8 +90,8 @@ Use JSON booleans (`true` or `false`) without quotes for the switches below.
 
 ## The Box updates
 
-Use **Actualizar The Box desde GitHub** in the Windows tray to install a newer stable release for the next launch.
-Enable **Actualizar The Box al iniciar** for automatic updates at startup. This is off by default and stored separately
+Use **Update The Box from GitHub** in the Windows tray to install a newer stable release for the next launch.
+Enable **Update The Box at startup** for automatic updates at startup. This is off by default and stored separately
 in `auto-update.enabled` under the app data directory. Only the tray changes this preference.
 The updater requires a writable folder and an executable named `the-box.exe`. It checks the asset against GitHub's SHA-256 digest
 and keeps the previous binary as `the-box.<version>.bak`. The digest checks integrity and is not a publisher signature.
@@ -88,7 +100,7 @@ and keeps the previous binary as `the-box.<version>.bak`. The digest checks inte
 
 Classic mode downloads a missing or invalid script even with automatic updates off.
 With updates enabled, a refresh is due after 24 hours or when metadata is missing or mismatched.
-You can also request an update from the General tab. If a stream is active, the app waits
+You can also request an update from **F9 → General → Download / Update Better xCloud**. If a stream is active, the app waits
 until it ends before reloading the classic portal.
 
 See the [configuration model](../src/config.rs) for defaults and the
