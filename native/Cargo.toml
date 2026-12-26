@@ -1,0 +1,36 @@
+[package]
+name = "the-box-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+dirs = "7"
+evdev = "0.13"
+gstreamer = "0.24"
+gstreamer-allocators = "0.24"
+gstreamer-app = { version = "0.24", features = ["v1_24"] }
+gstreamer-sdp = "0.24"
+gstreamer-video = { version = "0.24", features = ["v1_24"] }
+gstreamer-webrtc = { version = "0.24", features = ["v1_22"] }
+gtk4 = { version = "0.10", features = ["v4_16"] }
+libc = "0.2"
+pango = { version = "0.21", features = ["v1_56"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+# Development only: opens the interface with sample data and no account.
+preview = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

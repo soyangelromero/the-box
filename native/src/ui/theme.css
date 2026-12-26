@@ -1,0 +1,953 @@
+/* The Box Native
+ *
+ * Xbox green only where something can be pressed, is selected or is moving.
+ * Everything else is neutral, so the artwork brings the colour.
+ *
+ *   canvas #101010   surface #1b1b1b   raised #262626   line #333333
+ *   text   #f5f5f5   quiet   #adadad   faint  #858585
+ *   green  #107c10   hover   #138813   light  #6fcf4a
+ */
+
+window {
+  background-color: #101010;
+  color: #f5f5f5;
+  font-family: "Selawik", "Segoe UI", sans-serif;
+  font-size: 14px;
+}
+
+button,
+entry,
+dropdown > button,
+spinbutton,
+popover > contents {
+  font-family: inherit;
+  text-shadow: none;
+  box-shadow: none;
+}
+
+/* One focus ring for every control. */
+button:focus-visible,
+dropdown > button:focus-visible,
+switch:focus-visible,
+expander-widget:focus-visible > box > title,
+.pad button:focus,
+.pad switch:focus,
+.pad expander-widget:focus > box > title {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+selection {
+  background-color: #107c10;
+  color: #ffffff;
+}
+
+tooltip {
+  background-color: #262626;
+  color: #f5f5f5;
+  border: 1px solid #3a3a3a;
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+scrollbar,
+scrollbar > range > trough {
+  background: none;
+  border: none;
+}
+
+scrollbar slider {
+  min-width: 4px;
+  min-height: 32px;
+  border-radius: 3px;
+  background-color: alpha(#ffffff, 0.22);
+}
+
+scrollbar slider:hover {
+  background-color: alpha(#ffffff, 0.45);
+}
+
+/* Buttons */
+
+button {
+  background-image: none;
+  border: none;
+  border-radius: 4px;
+  outline: 0 solid transparent;
+  transition: background-color 90ms ease-out, color 90ms ease-out;
+}
+
+button.primary {
+  min-height: 24px;
+  padding: 8px 20px;
+  background-color: #107c10;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+button.primary:hover {
+  background-color: #138813;
+}
+
+button.primary:active {
+  background-color: #0c640c;
+}
+
+button.secondary {
+  min-height: 24px;
+  padding: 8px 18px;
+  background-color: alpha(#ffffff, 0.1);
+  color: #f5f5f5;
+}
+
+button.secondary:hover {
+  background-color: alpha(#ffffff, 0.17);
+}
+
+button.secondary:active {
+  background-color: alpha(#ffffff, 0.07);
+}
+
+button.quiet {
+  min-height: 24px;
+  padding: 6px 10px;
+  background-color: transparent;
+  color: #adadad;
+}
+
+button.quiet:hover {
+  background-color: alpha(#ffffff, 0.08);
+  color: #f5f5f5;
+}
+
+button.icon {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 8px;
+  background-color: transparent;
+  color: #d6d6d6;
+}
+
+button.icon:hover {
+  background-color: alpha(#ffffff, 0.12);
+  color: #ffffff;
+}
+
+button.icon:active {
+  background-color: alpha(#ffffff, 0.06);
+}
+
+button:disabled {
+  opacity: 0.45;
+}
+
+/* Top bar */
+
+.topbar {
+  padding: 16px 32px 12px 32px;
+}
+
+.brand {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+button.tab {
+  min-height: 24px;
+  padding: 6px 14px 7px 14px;
+  border-radius: 0;
+  background-color: transparent;
+  color: #adadad;
+  font-size: 15px;
+}
+
+button.tab:hover {
+  color: #ffffff;
+}
+
+button.tab.current {
+  color: #ffffff;
+  font-weight: 600;
+  background-image: linear-gradient(#6fcf4a, #6fcf4a);
+  background-size: 22px 3px;
+  background-position: center bottom;
+  background-repeat: no-repeat;
+}
+
+.clock {
+  margin-left: 12px;
+  font-size: 15px;
+  font-feature-settings: "tnum";
+}
+
+menubutton.account-button > button {
+  padding: 4px;
+  background: none;
+  border-radius: 99px;
+}
+
+.avatar {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 99px;
+  background-color: #107c10;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+menubutton.account-button > button:hover .avatar {
+  background-color: #138813;
+}
+
+popover > contents {
+  padding: 6px;
+  font-family: "Selawik", "Segoe UI", sans-serif;
+  font-size: 14px;
+  background-color: #202020;
+  color: #f5f5f5;
+  border: 1px solid #333333;
+  border-radius: 8px;
+}
+
+.account-name {
+  margin: 8px 12px 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.account-region {
+  margin: 2px 12px 0 12px;
+  color: #adadad;
+  font-size: 12px;
+}
+
+button.account-item {
+  min-width: 170px;
+  padding: 8px 12px;
+  background-color: transparent;
+}
+
+.account-region + button.account-item,
+.account-name + button.account-item {
+  margin-top: 10px;
+}
+
+button.account-item:hover {
+  background-color: alpha(#ffffff, 0.08);
+}
+
+/* Home, connection and errors share one place for text */
+
+.home {
+  padding: 6px 0 40px 0;
+}
+
+shelf {
+  min-height: 190px;
+  padding: 0 40px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.hero {
+  padding: 0 40px;
+}
+
+.stream-page .hero {
+  padding-bottom: 40px;
+}
+
+.hero-title {
+  font-size: 44px;
+  font-weight: 600;
+  letter-spacing: -0.6px;
+}
+
+.hero-meta {
+  margin-top: 4px;
+  color: #d6d6d6;
+  font-size: 14px;
+}
+
+.hero-text {
+  margin-top: 10px;
+  color: #d6d6d6;
+  font-size: 15px;
+}
+
+.hero-status {
+  margin-top: 6px;
+  color: #e6e6e6;
+  font-size: 17px;
+}
+
+.hero-note {
+  color: #adadad;
+  font-size: 13px;
+  font-feature-settings: "tnum";
+}
+
+.hero-actions {
+  margin-top: 20px;
+}
+
+button.hero-action {
+  min-width: 150px;
+  min-height: 28px;
+  padding: 10px 26px;
+  font-size: 16px;
+}
+
+.progress-line {
+  margin-top: 18px;
+  margin-bottom: 14px;
+}
+
+/* Sign in */
+
+.login {
+  padding: 32px 56px;
+}
+
+.login-title {
+  margin-top: 22px;
+  font-size: 40px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+}
+
+.login-text {
+  margin-top: 10px;
+  color: #d6d6d6;
+  font-size: 16px;
+}
+
+.login > button.primary,
+.login > button.secondary {
+  margin-top: 26px;
+  padding: 10px 28px;
+  font-size: 16px;
+}
+
+.login > .hero-note {
+  margin-top: 26px;
+  font-size: 15px;
+}
+
+.device {
+  margin-top: 14px;
+}
+
+.device-uri {
+  margin-top: 2px;
+  color: #6fcf4a;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.device-code {
+  font-size: 46px;
+  font-weight: 350;
+  letter-spacing: 6px;
+}
+
+.device-row {
+  margin-top: 10px;
+  margin-bottom: 14px;
+}
+
+.device button.primary {
+  padding: 9px 22px;
+}
+
+.device-status {
+  margin-top: 16px;
+}
+
+.problem {
+  color: #ffb3a7;
+  font-size: 14px;
+}
+
+.login > .problem {
+  margin-top: 18px;
+}
+
+/* Library */
+
+.page {
+  padding: 6px 40px 0 40px;
+}
+
+.library-bar {
+  padding-bottom: 14px;
+}
+
+.library-bar button.tab {
+  padding: 6px 2px 7px 2px;
+  margin-right: 14px;
+  font-size: 14px;
+}
+
+.library-count {
+  color: #858585;
+  font-size: 13px;
+}
+
+entry {
+  min-height: 34px;
+  padding: 0 10px;
+  background-color: alpha(#ffffff, 0.08);
+  color: #f5f5f5;
+  border: none;
+  border-radius: 4px;
+  outline: 0 solid transparent;
+}
+
+entry:focus-within {
+  background-color: alpha(#ffffff, 0.12);
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+entry image {
+  color: #adadad;
+}
+
+dropdown > button {
+  min-height: 34px;
+  padding: 0 12px;
+  background-color: alpha(#ffffff, 0.08);
+  color: #f5f5f5;
+}
+
+dropdown > button:hover {
+  background-color: alpha(#ffffff, 0.14);
+}
+
+dropdown listview,
+dropdown listview > row {
+  background: none;
+}
+
+dropdown listview > row {
+  padding: 7px 10px;
+  border-radius: 4px;
+}
+
+dropdown listview > row:hover,
+dropdown listview > row:selected {
+  background-color: alpha(#ffffff, 0.09);
+  color: #ffffff;
+}
+
+dropdown listview > row:focus-visible,
+.pad dropdown listview > row:focus {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+
+.library-grid {
+  background: none;
+  margin-left: -8px;
+  margin-right: -8px;
+}
+
+.library-grid > child {
+  padding: 0;
+  background: none;
+  border-radius: 10px;
+  outline: 0 solid transparent;
+}
+
+@keyframes turn-next {
+  from { opacity: 0; transform: translateX(28px); }
+}
+
+@keyframes turn-next-again {
+  from { opacity: 0; transform: translateX(28px); }
+}
+
+@keyframes turn-back {
+  from { opacity: 0; transform: translateX(-28px); }
+}
+
+@keyframes turn-back-again {
+  from { opacity: 0; transform: translateX(-28px); }
+}
+
+.turn-next {
+  animation: turn-next 180ms ease-out;
+}
+
+.turn-next-again {
+  animation: turn-next-again 180ms ease-out;
+}
+
+.turn-back {
+  animation: turn-back 180ms ease-out;
+}
+
+.turn-back-again {
+  animation: turn-back-again 180ms ease-out;
+}
+
+.pager {
+  padding: 10px 0 14px 0;
+}
+
+button.page-number,
+button.page-arrow {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  background-color: transparent;
+  color: #adadad;
+  font-size: 14px;
+  font-feature-settings: "tnum";
+}
+
+button.page-number:hover,
+button.page-arrow:hover {
+  background-color: alpha(#ffffff, 0.1);
+  color: #ffffff;
+}
+
+button.page-number.current {
+  background-color: #ffffff;
+  color: #101010;
+  font-weight: 600;
+}
+
+button.page-number:disabled {
+  background-color: transparent;
+  color: #adadad;
+  opacity: 1;
+  filter: none;
+}
+
+button.page-arrow:disabled {
+  background-color: transparent;
+  opacity: 0.3;
+}
+
+.page-trigger {
+  margin: 0 6px;
+  color: #858585;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0;
+}
+
+.pad .page-trigger {
+  opacity: 1;
+}
+
+.game {
+  padding: 8px 8px 10px 8px;
+}
+
+.poster {
+  border-radius: 8px;
+  background-color: #242424;
+}
+
+.poster-initials {
+  color: #6e6e6e;
+  font-size: 30px;
+  font-weight: 350;
+}
+
+/* The ring sits outside the art, like the one that marks a game on Home. */
+.library-grid > child:hover .poster {
+  box-shadow: 0 0 0 2px alpha(#ffffff, 0.35);
+}
+
+.library-grid > child:focus-visible .poster,
+.pad .library-grid > child:focus .poster {
+  box-shadow: 0 0 0 3px #ffffff;
+}
+
+.game-name {
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.game-note {
+  color: #858585;
+  font-size: 12px;
+}
+
+.notice {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  background-color: alpha(#262626, 0.92);
+  color: #d6d6d6;
+  font-size: 13px;
+}
+
+.notice.missing {
+  margin: 0 40px 10px 40px;
+  color: #ffd88a;
+}
+
+/* Empty and error pages */
+
+.message-title {
+  font-size: 26px;
+  font-weight: 600;
+}
+
+.message-text {
+  color: #adadad;
+  font-size: 15px;
+}
+
+.message .message-text {
+  margin-top: 4px;
+}
+
+.message button {
+  margin-top: 18px;
+}
+
+/* Consoles */
+
+.console-name {
+  margin-top: 14px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.console-meta {
+  color: #adadad;
+}
+
+.console-note {
+  margin-top: 6px;
+  color: #858585;
+  font-size: 13px;
+}
+
+.console button {
+  margin-top: 16px;
+}
+
+/* Playing */
+
+.stream-page.live {
+  background-color: #000000;
+}
+
+.stream-bar {
+  padding: 8px 14px 18px 20px;
+  background-image: linear-gradient(alpha(#000000, 0.8), transparent);
+}
+
+.stream-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.stream-bar button.icon.voice-on {
+  color: #54b054;
+}
+
+.voice-badge {
+  padding: 7px;
+  border-radius: 999px;
+  background-color: alpha(#000000, 0.6);
+  color: #c8c8c8;
+  transition: background-color 120ms ease-out;
+}
+
+.voice-badge.speaking {
+  background-color: #107c10;
+  color: #ffffff;
+}
+
+.hud {
+  padding: 10px 14px;
+  border-radius: 6px;
+  background-color: alpha(#000000, 0.72);
+  font-feature-settings: "tnum";
+}
+
+.hud-name {
+  color: #cccccc;
+  font-size: 12px;
+}
+
+.hud-value {
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.hud-value.fair {
+  color: #ffd88a;
+}
+
+.hud-value.problem {
+  color: #ffb3a7;
+}
+
+.pad-hint {
+  margin: 0 32px 24px;
+  color: #d6d6d6;
+  font-size: 13px;
+}
+
+.toast {
+  padding: 10px 18px;
+  border-radius: 6px;
+  background-color: #2b2b2b;
+  color: #f5f5f5;
+}
+
+.log {
+  color: #adadad;
+  font-family: monospace;
+  font-size: 12px;
+}
+
+.log-box {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  background-color: alpha(#000000, 0.45);
+}
+
+expander-widget {
+  margin-top: 16px;
+  color: #adadad;
+}
+
+/* Settings */
+
+.scrim {
+  background-color: alpha(#000000, 0.6);
+}
+
+/* Light: the text usually answers something on the screen. */
+.text-scrim {
+  background-color: alpha(#000000, 0.25);
+}
+
+.sheet {
+  border-radius: 8px;
+  background-color: #1b1b1b;
+}
+
+.text-box {
+  min-width: 480px;
+  padding: 24px 28px;
+}
+
+.text-box-title {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.text-box entry {
+  min-height: 42px;
+  font-size: 16px;
+}
+
+.text-box button.listening,
+.text-box button.listening:hover {
+  background-color: #f5f5f5;
+  color: #1b1b1b;
+}
+
+.text-box .pad-y {
+  color: #ffc83d;
+  font-weight: 700;
+}
+
+.text-box button.listening .pad-y {
+  color: #8a6100;
+}
+
+.sheet-header {
+  padding: 18px 16px 10px 28px;
+}
+
+.sheet-title {
+  font-size: 24px;
+  font-weight: 600;
+}
+
+.sheet-side {
+  min-width: 160px;
+  padding: 6px 12px 16px 16px;
+}
+
+button.settings-tab {
+  min-height: 24px;
+  padding: 7px 12px;
+  background-color: transparent;
+  color: #adadad;
+}
+
+button.settings-tab:hover {
+  color: #ffffff;
+}
+
+button.settings-tab.current {
+  color: #ffffff;
+  font-weight: 600;
+  background-color: alpha(#ffffff, 0.07);
+  background-image: linear-gradient(#6fcf4a, #6fcf4a);
+  background-size: 3px 16px;
+  background-position: left center;
+  background-repeat: no-repeat;
+}
+
+.sheet-body {
+  padding: 0 28px 20px 16px;
+}
+
+.settings-title {
+  margin-top: 22px;
+  padding-bottom: 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.settings-row {
+  min-height: 34px;
+  padding: 8px 0;
+  border-bottom: 1px solid alpha(#ffffff, 0.07);
+}
+
+.settings-note {
+  padding: 8px 0;
+  color: #8f8f8f;
+  font-size: 13px;
+}
+
+.settings-value {
+  color: #adadad;
+}
+
+.settings-group button.secondary {
+  margin-top: 12px;
+}
+
+.settings-row button.secondary {
+  margin-top: 0;
+}
+
+.sheet-footer {
+  padding: 14px 28px 18px 28px;
+}
+
+.region-row {
+  padding: 5px 0;
+}
+
+.good {
+  color: #6fcf4a;
+}
+
+.fair {
+  color: #ffd88a;
+}
+
+switch {
+  min-width: 40px;
+  min-height: 20px;
+  padding: 3px;
+  border: 1px solid #858585;
+  border-radius: 99px;
+  background-color: transparent;
+  background-image: none;
+  outline: 0 solid transparent;
+}
+
+switch > image {
+  opacity: 0;
+}
+
+switch > slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: 0;
+  border: none;
+  border-radius: 99px;
+  background-color: #c8c8c8;
+  background-image: none;
+  box-shadow: none;
+}
+
+switch:checked {
+  border-color: #107c10;
+  background-color: #107c10;
+}
+
+switch:checked > slider {
+  background-color: #ffffff;
+}
+
+spinbutton {
+  background-color: alpha(#ffffff, 0.08);
+  border: none;
+  border-radius: 4px;
+}
+
+spinbutton > button {
+  min-width: 18px;
+  background: none;
+  color: #adadad;
+}
+
+spinbutton > button:hover {
+  color: #ffffff;
+}
+
+/* Narrow windows, such as half of a tiled screen */
+
+.compact .topbar {
+  padding: 12px 20px 10px 20px;
+}
+
+.compact button.tab {
+  padding-left: 9px;
+  padding-right: 9px;
+}
+
+.compact shelf {
+  padding: 0 24px;
+}
+
+.compact .hero {
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+.compact .hero-title {
+  font-size: 30px;
+}
+
+.compact .page {
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+.compact .library-bar button.tab {
+  margin-right: 6px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.compact .login {
+  padding: 24px 32px;
+}
+
+.compact .login-title {
+  font-size: 30px;
+}

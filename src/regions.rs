@@ -74,7 +74,9 @@ pub struct AzureRegion {
     pub flag: &'static str,
     /// Continent grouping.
     pub continent: &'static str,
-    /// Host probed when measuring latency.
+    /// Host probed when measuring latency: the Azure Monitor endpoint of the
+    /// region. The streaming hostnames cannot be used, because most of them
+    /// share a front door near the user and hide the real distance.
     pub probe_host: &'static str,
 }
 
@@ -86,7 +88,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "East US",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "eus.core.gssv-play-prod.xboxlive.com",
+        probe_host: "eastus.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "EastUS2",
@@ -94,7 +96,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "East US 2",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "eus2.core.gssv-play-prod.xboxlive.com",
+        probe_host: "eastus2.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "NorthCentralUS",
@@ -102,7 +104,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "North Central US",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "ncus.core.gssv-play-prod.xboxlive.com",
+        probe_host: "northcentralus.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "SouthCentralUS",
@@ -110,7 +112,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "South Central US",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "scus.core.gssv-play-prod.xboxlive.com",
+        probe_host: "southcentralus.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "WestUS",
@@ -118,7 +120,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "West US",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "wus.core.gssv-play-prod.xboxlive.com",
+        probe_host: "westus.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "WestUS2",
@@ -126,7 +128,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "West US 2",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "wus2.core.gssv-play-prod.xboxlive.com",
+        probe_host: "westus2.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "WestUS3",
@@ -134,7 +136,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "West US 3",
         flag: "🇺🇸",
         continent: "america-north",
-        probe_host: "wus3.core.gssv-play-prod.xboxlive.com",
+        probe_host: "westus3.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "MexicoCentral",
@@ -142,7 +144,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Mexico Central",
         flag: "🇲🇽",
         continent: "america-north",
-        probe_host: "mxc.core.gssv-play-prod.xboxlive.com",
+        probe_host: "mexicocentral.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "BrazilSouth",
@@ -150,7 +152,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Brazil South",
         flag: "🇧🇷",
         continent: "america-south",
-        probe_host: "brs.core.gssv-play-prod.xboxlive.com",
+        probe_host: "brazilsouth.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "ChileCentral",
@@ -158,7 +160,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Chile Central",
         flag: "🇨🇱",
         continent: "america-south",
-        probe_host: "clc.core.gssv-play-prod.xboxlive.com",
+        probe_host: "chilecentral.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "WestEurope",
@@ -166,7 +168,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "West Europe",
         flag: "🇳🇱",
         continent: "europe",
-        probe_host: "weu.core.gssv-play-prod.xboxlive.com",
+        probe_host: "westeurope.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "UKSouth",
@@ -174,7 +176,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "UK South",
         flag: "🇬🇧",
         continent: "europe",
-        probe_host: "uks.core.gssv-play-prod.xboxlive.com",
+        probe_host: "uksouth.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "SwedenCentral",
@@ -182,7 +184,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Sweden Central",
         flag: "🇸🇪",
         continent: "europe",
-        probe_host: "sec.core.gssv-play-prod.xboxlive.com",
+        probe_host: "swedencentral.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "JapanEast",
@@ -190,7 +192,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Japan East",
         flag: "🇯🇵",
         continent: "asia",
-        probe_host: "jpe.core.gssv-play-prod.xboxlive.com",
+        probe_host: "japaneast.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "KoreaCentral",
@@ -198,7 +200,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Korea Central",
         flag: "🇰🇷",
         continent: "asia",
-        probe_host: "krc.core.gssv-play-prod.xboxlive.com",
+        probe_host: "koreacentral.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "CentralIndia",
@@ -206,7 +208,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Central India",
         flag: "🇮🇳",
         continent: "asia",
-        probe_host: "cin.core.gssv-play-prod.xboxlive.com",
+        probe_host: "centralindia.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "SouthIndia",
@@ -214,7 +216,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "South India",
         flag: "🇮🇳",
         continent: "asia",
-        probe_host: "sin.core.gssv-play-prod.xboxlive.com",
+        probe_host: "southindia.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "AustraliaEast",
@@ -222,7 +224,7 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Australia East",
         flag: "🇦🇺",
         continent: "australia",
-        probe_host: "aue.core.gssv-play-prod.xboxlive.com",
+        probe_host: "australiaeast.handler.control.monitor.azure.com",
     },
     AzureRegion {
         id: "AustraliaSouthEast",
@@ -230,9 +232,11 @@ pub const AZURE_REGIONS: &[AzureRegion] = &[
         display_name: "Australia South East",
         flag: "🇦🇺",
         continent: "australia",
-        probe_host: "ause.core.gssv-play-prod.xboxlive.com",
+        probe_host: "australiasoutheast.handler.control.monitor.azure.com",
     },
 ];
+
+const PROBES_PER_REGION: usize = 4;
 
 /// Result of a latency probe against a single region.
 #[derive(Debug, Clone, Serialize)]
@@ -297,16 +301,22 @@ fn order_probe_addrs(
     ordered
 }
 
+/// The best of a few handshakes, as a single one often meets a busy moment.
 fn measure_latency(host: &str, timeout: Duration) -> Option<u32> {
     let addrs = order_probe_addrs((host, 443).to_socket_addrs().ok()?);
-    for addr in addrs.into_iter().take(2) {
-        let started = Instant::now();
-        if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
-            let elapsed = started.elapsed().as_millis().min(u32::MAX as u128);
-            return Some(elapsed as u32);
+    addrs.into_iter().take(2).find_map(|addr| {
+        let mut best = handshake(&addr, timeout)?;
+        for _ in 1..PROBES_PER_REGION {
+            best = handshake(&addr, timeout).map_or(best, |time| best.min(time));
         }
-    }
-    None
+        Some(best.as_millis().min(u32::MAX as u128) as u32)
+    })
+}
+
+fn handshake(addr: &std::net::SocketAddr, timeout: Duration) -> Option<Duration> {
+    let started = Instant::now();
+    std::net::TcpStream::connect_timeout(addr, timeout).ok()?;
+    Some(started.elapsed())
 }
 
 /// JSON payload describing every static catalog exposed to the frontend.
@@ -345,9 +355,22 @@ mod tests {
         for region in AZURE_REGIONS {
             assert_eq!(
                 region.probe_host,
-                format!("{}.core.gssv-play-prod.xboxlive.com", region.short_code)
+                format!(
+                    "{}.handler.control.monitor.azure.com",
+                    region.id.to_lowercase()
+                )
             );
         }
+    }
+
+    #[test]
+    fn latency_is_measured_only_where_someone_answers() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let timeout = Duration::from_millis(500);
+        assert!(handshake(&addr, timeout).is_some());
+        drop(server);
+        assert!(handshake(&addr, timeout).is_none());
     }
 
     #[test]

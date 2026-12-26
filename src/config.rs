@@ -129,6 +129,18 @@ pub struct AppConfig {
     pub native_mkb_mode: NativeMkbMode,
     /// Enable controller vibration.
     pub enable_vibration: bool,
+    /// Microphone for the voice chat, or empty for the one the system uses.
+    pub microphone_device: String,
+    /// Remove echo and noise from the voice.
+    pub microphone_cleanup: bool,
+    /// Make up for the poor sound of Bluetooth headphones while their
+    /// microphone is in use.
+    pub enhance_call_audio: bool,
+    /// Keys that turn the microphone on and off, such as `Ctrl+Shift+m`.
+    pub microphone_shortcut: String,
+    /// Write what a game asks for with the keyboard of the computer instead of
+    /// the one Xbox shows.
+    pub type_on_computer: bool,
     /// Block known telemetry endpoints.
     pub block_telemetry: bool,
     /// Show the in-stream statistics HUD.
@@ -165,6 +177,11 @@ impl Default for AppConfig {
             remote_play_prefer_ipv6: false,
             native_mkb_mode: NativeMkbMode::Default,
             enable_vibration: true,
+            microphone_device: String::new(),
+            microphone_cleanup: true,
+            enhance_call_audio: true,
+            microphone_shortcut: "Ctrl+Shift+m".to_string(),
+            type_on_computer: false,
             block_telemetry: true,
             show_stats_hud: false,
             prevent_sleep: true,
@@ -412,6 +429,11 @@ mod tests {
         assert!(!config.remote_play_prefer_ipv6);
         assert_eq!(config.native_mkb_mode, NativeMkbMode::Default);
         assert!(config.enable_vibration);
+        assert_eq!(config.microphone_device, "");
+        assert!(config.microphone_cleanup);
+        assert!(config.enhance_call_audio);
+        assert_eq!(config.microphone_shortcut, "Ctrl+Shift+m");
+        assert!(!config.type_on_computer);
         assert!(config.block_telemetry);
         assert!(!config.show_stats_hud);
         assert!(config.prevent_sleep);
