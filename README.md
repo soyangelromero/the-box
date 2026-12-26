@@ -18,9 +18,7 @@ A native app written in Rust with GTK4 and GStreamer. No browser inside.
 
 Many console games run at 30 FPS, or wander between 30 and 60. The Box follows what moved between two pictures and draws the missing one on your graphics card, so the game reaches your screen at a steady 60. It works with cloud games and with your own console, and there is nothing to set up.
 
-![A crash in Grand Theft Auto V in slow motion, at 30 FPS on the left and with extra smoothness on the right](docs/assets/smoothness.gif)
-
-*In slow motion. Left: the 30 FPS that arrive. Right: what The Box shows.*
+![Choosing Grand Theft Auto VI and looking at extra smoothness in the settings](docs/assets/tour.gif)
 
 ### Grand Theft Auto VI
 
@@ -32,6 +30,10 @@ GTA VI is the game this was tuned with. Over Remote Play, on a small PC with an 
 | Pictures on the screen | **60** |
 | Time to draw each missing one | about 8 ms |
 
+The statistics (`Ctrl + Shift + S`) show it live. In this test video, 30 become 60:
+
+![Statistics during a game, with the FPS going from 30 to 60](docs/assets/stats.jpg)
+
 Fast turns of the camera, headlights at night and the text boxes of the game each have their own handling, because those are the places where drawn pictures tend to flicker.
 
 ### Good to know
@@ -42,8 +44,6 @@ Fast turns of the camera, headlights at night and the text boxes of the game eac
 - Something very fast, such as two cars crossing close to you, can look slightly off for one picture
 - Other programs that load the graphics card or the processor leave less room for it. If it cannot keep up, it rests for a few seconds and the game goes on as it came
 - It needs OpenGL ES 3.1 and video decoded by the graphics card. It has been tested on Intel graphics; on AMD it should work but nobody has confirmed it yet
-
-![Statistics during a game, with the FPS going from 30 to 60](docs/assets/stats.jpg)
 
 ## What else it does
 
@@ -128,6 +128,6 @@ Until 0.1.4 The Box was a Windows app. It is no longer developed, but [its downl
 
 ## Credits
 
-Text uses [Selawik](https://github.com/microsoft/Selawik) (SIL Open Font License) and the icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). The Grand Theft Auto V clip comes from the [Xiph.org test media](https://media.xiph.org/video/derf/).
+Text uses [Selawik](https://github.com/microsoft/Selawik) (SIL Open Font License) and the icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
 
 [MIT license](LICENSE) © 2026 The Box contributors. This is an unofficial project: Microsoft, Xbox and Rockstar Games do not sponsor or support it, and the games shown belong to their owners.
