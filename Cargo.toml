@@ -1,44 +1,35 @@
 [package]
 name = "the-box"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-rust-version = "1.80"
-description = "Ultra-optimized Dual-Mode Xbox Cloud Gaming & Remote Play client in Rust"
-authors = ["The Box contributors"]
+description = "Native Xbox Cloud Gaming and Remote Play for Linux, with 30 FPS games shown at 60"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/soyangelromero/the-box"
-keywords = ["xbox", "xcloud", "remote-play", "webview2", "game-streaming"]
-categories = ["gui", "multimedia::video"]
+publish = false
 
 [dependencies]
-sha2 = "0.11"
-semver = "1"
-tao = "0.38"
-wry = "0.58"
-webview2-com = "0.39"
-tray-icon = "0.28"
-ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip", "json"] }
+dirs = "7"
+evdev = "0.13"
+glow = "0.18.0"
+gstreamer = "0.24"
+gstreamer-allocators = "0.24"
+gstreamer-app = { version = "0.24", features = ["v1_24"] }
+gstreamer-sdp = "0.24"
+gstreamer-video = { version = "0.24", features = ["v1_24"] }
+gstreamer-webrtc = { version = "0.24", features = ["v1_22"] }
+gtk4 = { version = "0.10", features = ["v4_16"] }
+khronos-egl = { version = "6.0.0", features = ["static"] }
+libc = "0.2"
+pango = { version = "0.21", features = ["v1_56"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "json"] }
 url = "2"
-dirs = "7"
+uuid = { version = "1", features = ["v4"] }
 
-[dependencies.windows]
-version = "0.62"
-features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_System_Com",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Power",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Threading",
-    "Win32_UI_Input_XboxController",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-]
+[features]
+# Development only: opens the interface with sample data and no account.
+preview = []
 
 [profile.release]
 opt-level = 3

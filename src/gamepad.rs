@@ -1,931 +1,769 @@
-//! XInput gamepad bridge.
+//! Linux evdev gamepad discovery, polling, and FF_RUMBLE force feedback.
 //!
-//! A single background thread polls up to four XInput controllers and publishes
-//! change-driven snapshots either into a caller supplied shared-memory buffer
-//! (zero-IPC fast path) or, as a fallback, to a caller supplied event sink
-//! (normally `ICoreWebView2::PostWebMessageAsString`). The module is
-//! deliberately self-contained: callers never touch `windows` types, only
-//! [`GamepadSnapshot`], [`GamepadShmView`] and [`GamepadMessage`].
-//!
-//! Design notes:
-//!
-//! * The Guide button is only exposed by the undocumented ordinal 100 export of
-//!   `xinput1_4.dll` (`XInputGetStateEx`); it is resolved lazily and the bridge
-//!   transparently degrades to the public `XInputGetState` when unavailable.
-//! * Snapshots are compared through a quantised key, so a resting controller
-//!   emits no events whatsoever and the JavaScript bridge stays idle.
-//! * When shared memory is active every routine input update is written straight
-//!   into the atomic slot buffer and never crosses the WebView2 message channel;
-//!   only connection transitions are posted to the page.
-//! * Rumble requests are scheduled on the polling thread, which keeps motor
-//!   state in one place and guarantees the motors are cleared on focus loss or
-//!   shutdown instead of spinning forever in the background.
-//! * When the window is not foreground, input is not forwarded to the page and
-//!   every connected pad is reported as neutral exactly once, so no button
-//!   appears "stuck" after an Alt-Tab.
+//! Public API is consumed by `media.rs` / `ui.rs` in Wave 2.
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::thread::{self, JoinHandle};
+#![allow(dead_code)]
+
+use std::ffi::CString;
+use std::fs;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCSTR};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Input::XboxController::{
-    XInputGetState, XInputSetState, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
-    XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-    XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-    XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XUSER_MAX_COUNT,
+use evdev::{
+    AbsoluteAxisCode, AttributeSet, Device, FFEffect, FFEffectCode, FFEffectData, FFEffectKind,
+    FFReplay, FFTrigger, KeyCode,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild};
 
-/// Number of XInput slots polled by the bridge.
-const SLOT_COUNT: usize = XUSER_MAX_COUNT as usize;
+use crate::stop::{poll, readable, StopFlag};
+use crate::types::{GamepadState, VibrationFrame};
 
-/// Poll iterations between foreground window checks (~32 ms at the 8 ms
-/// streaming cadence).
-const FOREGROUND_CHECK_INTERVAL: u32 = 4;
+/// Maximum number of controllers tracked simultaneously (XInput slot count).
+const MAX_GAMEPADS: usize = 4;
 
-/// Poll iterations between probes of disconnected secondary slots (~128 ms at
-/// the 8 ms streaming cadence) while at least one pad is connected.
-const DISCONNECTED_SLOT_POLL_INTERVAL: u32 = 16;
+/// Per-axis thumbstick deadzone applied before rescaling.
+const STICK_DEADZONE: f32 = 0.06;
 
-/// Size of the WebView2 shared gamepad buffer, in bytes.
-pub const GAMEPAD_SHM_BYTES: usize = 256;
+/// Directory containing Linux input event devices.
+const INPUT_DEV_DIR: &str = "/dev/input";
 
-/// Stride, in `AtomicU32`s, between per-controller slots in shared memory.
-pub const GAMEPAD_SHM_SLOT_U32S: usize = 16;
+/// udev needs a moment to grant access to a device that just appeared.
+const DEVICE_SETTLE: Duration = Duration::from_millis(250);
 
-/// Total `AtomicU32` words in the shared buffer (64 for the 256-byte buffer).
-const GAMEPAD_SHM_WORDS: usize = GAMEPAD_SHM_BYTES / std::mem::size_of::<u32>();
+/// Scan period when the kernel offers no change notifications.
+const RESCAN_FALLBACK: Duration = Duration::from_secs(5);
 
-// The buffer must hold one 16-word slot per XInput controller.
-const _: () = assert!(GAMEPAD_SHM_WORDS == GAMEPAD_SHM_SLOT_U32S * SLOT_COUNT);
+/// How long View and Menu are held during a game to open the app's own bar.
+const APP_MENU_HOLD: Duration = Duration::from_millis(800);
 
-/// Undocumented Guide button bit; the public XInput headers omit it.
-const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400;
+/// How often a game looks whether the app has given the controller back.
+const GAME_RESUME_CHECK: Duration = Duration::from_millis(100);
 
-/// Radial rest dead-zone applied to every thumbstick axis.
-const STICK_NOISE_FLOOR: u16 = 1600;
+/// The controller drives the game.
+const OWNER_GAME: u8 = 0;
+/// The controller moves around the app and the game sees it at rest.
+const OWNER_APP: u8 = 1;
+/// Back to the game as soon as every button is up.
+const OWNER_RELEASING: u8 = 2;
 
-/// Raw trigger value below which the trigger counts as released.
-const TRIGGER_NOISE_FLOOR: u8 = 3;
-
-/// Raw trigger value above which the digital trigger button bits fire.
-const TRIGGER_DIGITAL_THRESHOLD: u8 = 30;
-
-/// Immutable per-frame view of one controller slot.
-///
-/// Axis conventions match the W3C Gamepad API so the page can feed the values
-/// straight into `navigator.getGamepads()` style consumers:
-/// `lt`/`rt` are `0.0..=1.0`, sticks are `-1.0..=1.0` with up being negative.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GamepadSnapshot {
-    pub index: u8,
-    pub connected: bool,
-    pub buttons_mask: u32,
-    pub lt: f32,
-    pub rt: f32,
-    pub lx: f32,
-    pub ly: f32,
-    pub rx: f32,
-    pub ry: f32,
+/// Notices View and Menu held together, once per press.
+#[derive(Debug, Default)]
+pub struct AppMenuCombo {
+    since: Option<Instant>,
+    fired: bool,
 }
 
-impl GamepadSnapshot {
-    /// Snapshot with every input released.
-    pub fn neutral(index: u8, connected: bool) -> Self {
+impl AppMenuCombo {
+    pub fn step(&mut self, pads: &[GamepadState], now: Instant) -> bool {
+        if !pads.iter().any(|pad| pad.view && pad.menu) {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.fired || now.saturating_duration_since(since) < APP_MENU_HOLD {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
+
+    /// Whether the buttons are down and still counting.
+    pub fn is_pending(&self) -> bool {
+        self.since.is_some() && !self.fired
+    }
+}
+
+/// Tells when controllers are plugged in or out, through `/dev/input`.
+pub struct DeviceWatch(OwnedFd);
+
+/// One connected gamepad slot.
+struct Slot {
+    path: PathBuf,
+    name: String,
+    device: Device,
+    effect: Option<FFEffect>,
+    axes: AxisLayout,
+    positional: bool,
+    /// Shares the device's event queue, so it can be polled without the lock.
+    events: Option<Arc<OwnedFd>>,
+}
+
+/// Which evdev axes carry the right stick and the triggers. A `None` trigger
+/// is only a button (`BTN_TL2`/`BTN_TR2`) on that controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AxisLayout {
+    rx: AbsoluteAxisCode,
+    ry: AbsoluteAxisCode,
+    lt: Option<AbsoluteAxisCode>,
+    rt: Option<AbsoluteAxisCode>,
+}
+
+/// Bluetooth Xbox pads report triggers as `ABS_BRAKE`/`ABS_GAS` and the right
+/// stick as `ABS_Z`/`ABS_RZ`; USB `xpad` uses `ABS_RX`/`ABS_RY` + `ABS_Z`/`ABS_RZ`.
+/// Many generic pads have no `ABS_RX`/`ABS_RY` and put the stick on `Z`/`RZ`.
+fn axis_layout(has: impl Fn(AbsoluteAxisCode) -> bool) -> AxisLayout {
+    use AbsoluteAxisCode as Axis;
+    if has(Axis::ABS_GAS) && has(Axis::ABS_BRAKE) {
+        let (rx, ry) = if has(Axis::ABS_Z) && has(Axis::ABS_RZ) {
+            (Axis::ABS_Z, Axis::ABS_RZ)
+        } else {
+            (Axis::ABS_RX, Axis::ABS_RY)
+        };
+        AxisLayout {
+            rx,
+            ry,
+            lt: Some(Axis::ABS_BRAKE),
+            rt: Some(Axis::ABS_GAS),
+        }
+    } else if !(has(Axis::ABS_RX) && has(Axis::ABS_RY)) && has(Axis::ABS_Z) && has(Axis::ABS_RZ) {
+        AxisLayout {
+            rx: Axis::ABS_Z,
+            ry: Axis::ABS_RZ,
+            lt: None,
+            rt: None,
+        }
+    } else {
+        AxisLayout {
+            rx: Axis::ABS_RX,
+            ry: Axis::ABS_RY,
+            lt: has(Axis::ABS_Z).then_some(Axis::ABS_Z),
+            rt: has(Axis::ABS_RZ).then_some(Axis::ABS_RZ),
+        }
+    }
+}
+
+/// Sony and Nintendo drivers name the face buttons by position, so `BTN_WEST`
+/// is Xbox X. `xpad` names them by label, which swaps north and west.
+fn positional_face_buttons(vendor: u16) -> bool {
+    matches!(vendor, 0x054c | 0x057e)
+}
+
+/// Digital D-pad state derived from hat axes and alternate button codes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DpadState {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+}
+
+/// Raw evdev absolute axis triplets `(value, minimum, maximum)`.
+#[derive(Debug, Clone, Copy, Default)]
+struct RawAxes {
+    lx: (i32, i32, i32),
+    ly: (i32, i32, i32),
+    rx: (i32, i32, i32),
+    ry: (i32, i32, i32),
+    lt: Option<(i32, i32, i32)>,
+    rt: Option<(i32, i32, i32)>,
+    hat_x: i32,
+    hat_y: i32,
+}
+
+/// Manager state protected by a mutex so the handle is `Send + Sync`.
+struct ManagerState {
+    slots: [Option<Slot>; MAX_GAMEPADS],
+}
+
+impl ManagerState {
+    fn new() -> Self {
         Self {
-            index,
-            connected,
-            buttons_mask: 0,
-            lt: 0.0,
-            rt: 0.0,
-            lx: 0.0,
-            ly: 0.0,
-            rx: 0.0,
-            ry: 0.0,
+            slots: std::array::from_fn(|_| None),
         }
     }
 }
 
-/// Event handed to the page through the WebView2 message channel.
-///
-/// When shared memory is unavailable this carries whole snapshots; when it is
-/// active it is reserved for connection transitions, so normal gameplay traffic
-/// never crosses the IPC boundary.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GamepadMessage {
-    /// A slot became connected or disconnected.
-    ConnectionChanged { index: u8, connected: bool },
-    /// Full snapshot used only when no shared-memory view is available.
-    FallbackSnapshot(GamepadSnapshot),
+/// Discovers, polls, and drives Linux evdev controllers.
+pub struct GamepadManager {
+    state: Mutex<ManagerState>,
+    owner: AtomicU8,
 }
 
-impl GamepadMessage {
-    /// Encodes the event for `ICoreWebView2::PostWebMessageAsString`.
-    pub fn to_wire_message(self) -> String {
-        match self {
-            Self::ConnectionChanged { index, connected } => {
-                format!("xrs_gp_conn:{index}:{}", u8::from(connected))
+impl Default for GamepadManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GamepadManager {
+    /// Creates a manager and performs an initial device scan.
+    pub fn new() -> Self {
+        let manager = Self {
+            state: Mutex::new(ManagerState::new()),
+            owner: AtomicU8::new(OWNER_GAME),
+        };
+        manager.rescan();
+        manager
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ManagerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Scans `/dev/input/event*` for newly attached gamepads and drops unplugged ones.
+    pub fn rescan(&self) {
+        // Snapshot known paths, then count free slots and probe devices without the lock held.
+        let known_paths: Vec<PathBuf> = {
+            let state = self.lock();
+            state
+                .slots
+                .iter()
+                .filter_map(|slot| slot.as_ref().map(|entry| entry.path.clone()))
+                .collect()
+        };
+        let live_slots = known_paths.iter().filter(|path| path.exists()).count();
+        let free_slots = MAX_GAMEPADS.saturating_sub(live_slots);
+
+        let mut probed: Vec<(PathBuf, String, Device)> = Vec::new();
+        if free_slots > 0 {
+            if let Ok(entries) = fs::read_dir(INPUT_DEV_DIR) {
+                let mut candidates: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("event"))
+                    })
+                    .collect();
+                candidates.sort();
+
+                for path in candidates {
+                    if probed.len() >= free_slots {
+                        break;
+                    }
+                    if known_paths.contains(&path) {
+                        continue;
+                    }
+
+                    // Skip permission-denied, vanished, or non-gamepad devices silently.
+                    let Ok(device) = Device::open(&path) else {
+                        continue;
+                    };
+                    if !is_gamepad(&device) {
+                        continue;
+                    }
+                    let name = device.name().unwrap_or("Xbox Controller").to_string();
+                    probed.push((path, name, device));
+                }
             }
-            Self::FallbackSnapshot(snap) => format!(
-                "xrs_gp:{},{},{},{},{},{},{},{},{}",
-                snap.index,
-                u8::from(snap.connected),
-                snap.buttons_mask,
-                fmt_axis(snap.lt),
-                fmt_axis(snap.rt),
-                fmt_axis(snap.lx),
-                fmt_axis(snap.ly),
-                fmt_axis(snap.rx),
-                fmt_axis(snap.ry),
-            ),
+        }
+
+        let removed: Vec<Slot> = {
+            let mut state = self.lock();
+
+            let mut removed = Vec::new();
+            for slot in &mut state.slots {
+                if slot.as_ref().is_some_and(|entry| !entry.path.exists()) {
+                    if let Some(entry) = slot.take() {
+                        removed.push(entry);
+                    }
+                }
+            }
+
+            for (path, name, device) in probed {
+                if state
+                    .slots
+                    .iter()
+                    .any(|slot| slot.as_ref().is_some_and(|entry| entry.path == path))
+                {
+                    continue;
+                }
+                let Some(free_index) = state.slots.iter().position(Option::is_none) else {
+                    break;
+                };
+                let axes = axis_layout(|code| {
+                    device
+                        .supported_absolute_axes()
+                        .is_some_and(|supported| supported.contains(code))
+                });
+                let positional = positional_face_buttons(device.input_id().vendor());
+                let events = device
+                    .set_nonblocking(true)
+                    .and_then(|()| device.as_fd().try_clone_to_owned())
+                    .ok()
+                    .map(Arc::new);
+                state.slots[free_index] = Some(Slot {
+                    axes,
+                    positional,
+                    path,
+                    name,
+                    device,
+                    effect: None,
+                    events,
+                });
+            }
+
+            removed
+        };
+
+        for mut entry in removed {
+            stop_slot_effect(&mut entry);
         }
     }
-}
 
-/// Non-owning view into the 256-byte WebView2 shared gamepad buffer.
-///
-/// Slot `i` occupies [`GAMEPAD_SHM_SLOT_U32S`] words starting at word
-/// `i * GAMEPAD_SHM_SLOT_U32S`:
-///
-/// | Word   | Contents                          |
-/// |--------|-----------------------------------|
-/// | `+0`   | `seq` (odd while writing)         |
-/// | `+1`   | `connected` (`0`/`1`)             |
-/// | `+2`   | `buttons_mask`                    |
-/// | `+3..` | `lt`, `rt`, `lx`, `ly`, `rx`, `ry` as IEEE-754 bits |
-/// | `+9`   | `change_counter`                  |
-#[derive(Clone, Copy)]
-pub struct GamepadShmView {
-    ptr: *mut u8,
-}
-
-// Safety: writes use atomic operations on a caller-owned shared buffer whose
-// lifetime outlives the polling thread (enforced via `GamepadBridge::shutdown`
-// before `WebViewNetController` closes the buffer).
-unsafe impl Send for GamepadShmView {}
-unsafe impl Sync for GamepadShmView {}
-
-impl GamepadShmView {
-    /// Wraps a raw 256-byte shared-buffer pointer.
-    ///
-    /// # Safety
-    /// `ptr` must point to at least [`GAMEPAD_SHM_BYTES`] 4-byte-aligned bytes
-    /// that remain mapped for the lifetime of this view.
-    pub unsafe fn from_raw(ptr: *mut u8) -> Self {
-        Self { ptr }
+    /// Blocks until a controller reports something, `stop` is set or `timeout`
+    /// passes, then empties the event queues. State is read by [`Self::snapshot`].
+    pub fn wait_for_input(&self, stop: &StopFlag, timeout: Duration) {
+        self.wait_for_change(stop, None, timeout);
     }
 
-    /// Atomically writes one controller slot using a seqlock.
-    ///
-    /// The sequence word turns odd for the duration of the write and even again
-    /// once the slot is consistent, so readers can detect torn snapshots.
-    pub fn write_slot(&self, snap: &GamepadSnapshot) {
-        let idx = usize::from(snap.index);
+    /// Like [`Self::wait_for_input`], and also returns `true` when a controller
+    /// may have come or gone and [`Self::rescan`] is due.
+    pub fn wait_for_change(
+        &self,
+        stop: &StopFlag,
+        watch: Option<&DeviceWatch>,
+        timeout: Duration,
+    ) -> bool {
+        let queues: Vec<Arc<OwnedFd>> = {
+            let state = self.lock();
+            state
+                .slots
+                .iter()
+                .flatten()
+                .filter_map(|slot| slot.events.clone())
+                .collect()
+        };
+        let mut fds: Vec<libc::pollfd> = queues
+            .iter()
+            .map(|queue| readable(queue.as_raw_fd()))
+            .collect();
+        let pads = fds.len();
+        fds.extend(watch.map(|watch| readable(watch.0.as_raw_fd())));
+        fds.extend(stop.wake_fd().map(readable));
+        poll(&mut fds, timeout);
+        for entry in &fds[..pads] {
+            if entry.revents & libc::POLLIN != 0 {
+                drain(entry.fd);
+            } else if entry.revents != 0 {
+                // Unplugged: avoid spinning until the slot is dropped.
+                stop.wait(DEVICE_SETTLE);
+            }
+        }
+        if watch.is_none() || fds[pads].revents & libc::POLLIN == 0 {
+            return false;
+        }
+        // One plug-in is a burst of changes; take them all at once.
+        let stopped = stop.wait(DEVICE_SETTLE);
+        drain(fds[pads].fd);
+        !stopped
+    }
 
-        if idx >= SLOT_COUNT
-            || self.ptr.is_null()
-            // Alignment is always a power of two, so the mask keeps this
-            // readable and MSRV-neutral without `is_multiple_of`.
-            || (self.ptr as usize) & (std::mem::align_of::<AtomicU32>() - 1) != 0
-        {
+    pub fn watch(&self) -> Option<DeviceWatch> {
+        watch_input_dir().map(DeviceWatch)
+    }
+
+    /// Gives the controllers to the app or back to the game. Buttons still
+    /// down when the app lets go do not reach the game.
+    pub fn set_app_owner(&self, app: bool) {
+        if app {
+            self.owner.store(OWNER_APP, Ordering::Release);
+        } else {
+            let _ = self.owner.compare_exchange(
+                OWNER_APP,
+                OWNER_RELEASING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// What the game may see: controllers at rest while the app has them.
+    pub fn game_snapshot(&self) -> Vec<GamepadState> {
+        let frames = self.snapshot();
+        let owner = self.owner.load(Ordering::Acquire);
+        if owner == OWNER_GAME {
+            return frames;
+        }
+        if owner == OWNER_RELEASING && !frames.iter().any(any_button) {
+            let _ = self.owner.compare_exchange(
+                OWNER_RELEASING,
+                OWNER_GAME,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return frames;
+        }
+        frames
+            .iter()
+            .map(|frame| GamepadState {
+                index: frame.index,
+                ..GamepadState::default()
+            })
+            .collect()
+    }
+
+    /// [`Self::wait_for_input`] for the game, which leaves the events to the
+    /// app while the app has the controllers.
+    pub fn wait_for_game_input(&self, stop: &StopFlag, timeout: Duration) {
+        if self.owner.load(Ordering::Acquire) == OWNER_APP {
+            stop.wait(timeout.min(GAME_RESUME_CHECK));
+        } else {
+            self.wait_for_input(stop, timeout);
+        }
+    }
+
+    /// Rescans whenever `/dev/input` changes, until `stop` is set.
+    pub fn watch_devices(&self, stop: &StopFlag) {
+        let Some(watch) = watch_input_dir() else {
+            while !stop.wait(RESCAN_FALLBACK) {
+                self.rescan();
+            }
+            return;
+        };
+        while !stop.is_set() {
+            let mut fds = vec![readable(watch.as_raw_fd())];
+            fds.extend(stop.wake_fd().map(readable));
+            poll(&mut fds, Duration::from_secs(3600));
+            if fds[0].revents & libc::POLLIN == 0 {
+                continue;
+            }
+            // One plug-in is a burst of changes; take them all at once.
+            if stop.wait(DEVICE_SETTLE) {
+                return;
+            }
+            drain(watch.as_raw_fd());
+            self.rescan();
+        }
+    }
+
+    /// Returns the device names of connected controllers in slot order.
+    pub fn connected_names(&self) -> Vec<String> {
+        let state = self.lock();
+        state
+            .slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|entry| entry.name.clone()))
+            .collect()
+    }
+
+    /// Reads the current state of every connected controller in slot order.
+    ///
+    /// Devices that disappeared (`ENODEV`) are removed from their slot.
+    pub fn snapshot(&self) -> Vec<GamepadState> {
+        let mut state = self.lock();
+        let mut result = Vec::new();
+
+        for (index, slot_opt) in state.slots.iter_mut().enumerate() {
+            let Some(slot) = slot_opt.as_mut() else {
+                continue;
+            };
+
+            let layout = slot.axes;
+            let keys = slot.device.get_key_state();
+            let abs = slot.device.get_abs_state();
+
+            let (keys, abs) = match (keys, abs) {
+                (Ok(keys), Ok(abs)) => (keys, abs),
+                (Err(err), _) | (_, Err(err)) => {
+                    if err.raw_os_error() == Some(libc::ENODEV) {
+                        stop_slot_effect(slot);
+                        *slot_opt = None;
+                    }
+                    continue;
+                }
+            };
+
+            let axis = |code: AbsoluteAxisCode| {
+                let info = &abs[code.0 as usize];
+                (info.value, info.minimum, info.maximum)
+            };
+
+            let raw = RawAxes {
+                hat_x: axis(AbsoluteAxisCode::ABS_HAT0X).0,
+                hat_y: axis(AbsoluteAxisCode::ABS_HAT0Y).0,
+                lx: axis(AbsoluteAxisCode::ABS_X),
+                ly: axis(AbsoluteAxisCode::ABS_Y),
+                rx: axis(layout.rx),
+                ry: axis(layout.ry),
+                lt: layout.lt.map(axis),
+                rt: layout.rt.map(axis),
+            };
+
+            result.push(build_gamepad_state(
+                index as u8,
+                &keys,
+                raw,
+                slot.positional,
+            ));
+        }
+
+        result
+    }
+
+    /// Stops any active force-feedback effect on all connected controllers.
+    pub fn stop_all_rumble(&self) {
+        let mut state = self.lock();
+        for slot in state.slots.iter_mut().flatten() {
+            stop_slot_effect(slot);
+        }
+    }
+
+    /// Applies a host vibration frame to the addressed controller.
+    ///
+    /// Best effort: unsupported, read-only, or vanished devices are ignored.
+    pub fn apply_rumble(&self, frame: &VibrationFrame, enabled: bool) {
+        let stop = !enabled || should_stop_rumble(frame);
+        let mut state = self.lock();
+        let Some(slot) = state
+            .slots
+            .get_mut(frame.gamepad_index as usize)
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+
+        if stop {
+            stop_slot_effect(slot);
             return;
         }
 
-        let words: &[AtomicU32; GAMEPAD_SHM_WORDS] =
-            unsafe { &*(self.ptr as *const [AtomicU32; GAMEPAD_SHM_WORDS]) };
-        let base = idx * GAMEPAD_SHM_SLOT_U32S;
-
-        let prev_seq = words[base].load(Ordering::Relaxed);
-        let odd_seq = (prev_seq & !1u32).wrapping_add(1);
-        words[base].store(odd_seq, Ordering::Release);
-        // Publish barrier: keep the relaxed payload stores below from being
-        // reordered ahead of the odd sequence word above.
-        std::sync::atomic::fence(Ordering::Release);
-
-        words[base + 1].store(u32::from(snap.connected), Ordering::Relaxed);
-        words[base + 2].store(snap.buttons_mask, Ordering::Relaxed);
-        words[base + 3].store(snap.lt.to_bits(), Ordering::Relaxed);
-        words[base + 4].store(snap.rt.to_bits(), Ordering::Relaxed);
-        words[base + 5].store(snap.lx.to_bits(), Ordering::Relaxed);
-        words[base + 6].store(snap.ly.to_bits(), Ordering::Relaxed);
-        words[base + 7].store(snap.rx.to_bits(), Ordering::Relaxed);
-        words[base + 8].store(snap.ry.to_bits(), Ordering::Relaxed);
-
-        let prev_change = words[base + 9].load(Ordering::Relaxed);
-        words[base + 9].store(prev_change.wrapping_add(1), Ordering::Relaxed);
-
-        words[base].store(odd_seq.wrapping_add(1), Ordering::Release);
-    }
-}
-
-/// Formats an axis for the wire fast path, trimming to a minimal literal.
-fn fmt_axis(value: f32) -> String {
-    if value.abs() < 0.0005 {
-        return "0".to_owned();
-    }
-
-    let mut text = format!("{value:.4}");
-
-    while text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-
-    text
-}
-
-/// Quantised snapshot used for change detection.
-///
-/// `(connected, buttons_mask, lt, rt, lx, ly, rx, ry)` with axes rounded to
-/// thousandths, which is far below anything a player can perceive but far above
-/// XInput's idle jitter.
-type QuantKey = (bool, u32, i32, i32, i32, i32, i32, i32);
-
-fn quantize_axis(value: f32) -> i32 {
-    (value * 1000.0).round() as i32
-}
-
-fn quantized_key(snapshot: &GamepadSnapshot) -> QuantKey {
-    (
-        snapshot.connected,
-        snapshot.buttons_mask,
-        quantize_axis(snapshot.lt),
-        quantize_axis(snapshot.rt),
-        quantize_axis(snapshot.lx),
-        quantize_axis(snapshot.ly),
-        quantize_axis(snapshot.rx),
-        quantize_axis(snapshot.ry),
-    )
-}
-
-/// Maps raw XInput button bits onto the W3C Standard Gamepad layout.
-///
-/// Bit order: A, B, X, Y, LB, RB, LT, RT, Back, Start, LS, RS, D-Up, D-Down,
-/// D-Left, D-Right, Guide.
-fn map_xinput_buttons(w_buttons: u16, lt: u8, rt: u8) -> u32 {
-    let mut mask = 0u32;
-
-    let mut set = |active: bool, bit: u32| {
-        if active {
-            mask |= 1 << bit;
+        let supports_rumble = slot
+            .device
+            .supported_ff()
+            .is_some_and(|effects| effects.contains(FFEffectCode::FF_RUMBLE));
+        if !supports_rumble {
+            return;
         }
-    };
 
-    set(w_buttons & XINPUT_GAMEPAD_A.0 != 0, 0);
-    set(w_buttons & XINPUT_GAMEPAD_B.0 != 0, 1);
-    set(w_buttons & XINPUT_GAMEPAD_X.0 != 0, 2);
-    set(w_buttons & XINPUT_GAMEPAD_Y.0 != 0, 3);
-    set(w_buttons & XINPUT_GAMEPAD_LEFT_SHOULDER.0 != 0, 4);
-    set(w_buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER.0 != 0, 5);
-    set(lt > TRIGGER_DIGITAL_THRESHOLD, 6);
-    set(rt > TRIGGER_DIGITAL_THRESHOLD, 7);
-    set(w_buttons & XINPUT_GAMEPAD_BACK.0 != 0, 8);
-    set(w_buttons & XINPUT_GAMEPAD_START.0 != 0, 9);
-    set(w_buttons & XINPUT_GAMEPAD_LEFT_THUMB.0 != 0, 10);
-    set(w_buttons & XINPUT_GAMEPAD_RIGHT_THUMB.0 != 0, 11);
-    set(w_buttons & XINPUT_GAMEPAD_DPAD_UP.0 != 0, 12);
-    set(w_buttons & XINPUT_GAMEPAD_DPAD_DOWN.0 != 0, 13);
-    set(w_buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 != 0, 14);
-    set(w_buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 != 0, 15);
-    set(w_buttons & XINPUT_GAMEPAD_GUIDE != 0, 16);
+        let effect_data = FFEffectData {
+            direction: 0,
+            trigger: FFTrigger::default(),
+            replay: FFReplay {
+                length: frame.duration_ms,
+                delay: frame.delay_ms,
+            },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: motor_magnitude(frame.left_motor_percent),
+                weak_magnitude: motor_magnitude(weak_motor_percent(frame)),
+            },
+        };
 
-    mask
+        let plays = i32::from(frame.repeat.saturating_add(1));
+
+        if let Some(effect) = slot.effect.as_mut() {
+            if effect.update(effect_data).is_ok() {
+                let _ = effect.play(plays);
+                return;
+            }
+        }
+
+        if let Ok(mut effect) = slot.device.upload_ff_effect(effect_data) {
+            let _ = effect.play(plays);
+            slot.effect = Some(effect);
+        }
+    }
 }
 
-/// Normalises a raw thumbstick axis and rejects rest-position jitter.
-///
-/// `invert` is used for the Y axes so that up maps to `-1.0` and down to
-/// `+1.0`, matching the W3C Gamepad API.
-fn normalize_stick(raw: i16, invert: bool) -> f32 {
-    if raw.unsigned_abs() < STICK_NOISE_FLOOR {
-        return 0.0;
+/// Discards everything queued on a non-blocking descriptor.
+fn any_button(pad: &GamepadState) -> bool {
+    [
+        pad.nexus,
+        pad.menu,
+        pad.view,
+        pad.a,
+        pad.b,
+        pad.x,
+        pad.y,
+        pad.dpad_up,
+        pad.dpad_down,
+        pad.dpad_left,
+        pad.dpad_right,
+        pad.lb,
+        pad.rb,
+        pad.ls,
+        pad.rs,
+    ]
+    .contains(&true)
+}
+
+fn drain(fd: RawFd) {
+    let mut buffer = [0u8; 4096];
+    // SAFETY: `fd` is open for the duration of the call and `buffer` is ours.
+    while unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+}
+
+fn watch_input_dir() -> Option<OwnedFd> {
+    let dir = CString::new(INPUT_DEV_DIR).ok()?;
+    // SAFETY: the descriptor is checked and owned before any other use.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+        if fd < 0 {
+            return None;
+        }
+        let watch = OwnedFd::from_raw_fd(fd);
+        // `IN_ATTRIB` is udev granting access after the node appears.
+        let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB;
+        (libc::inotify_add_watch(fd, dir.as_ptr(), mask) >= 0).then_some(watch)
     }
+}
 
-    let mut value = (f32::from(raw) / 32767.0).clamp(-1.0, 1.0);
-
-    if invert {
-        value = -value;
+/// Best-effort stop of a slot's active force-feedback effect.
+fn stop_slot_effect(slot: &mut Slot) {
+    if let Some(effect) = slot.effect.as_mut() {
+        let _ = effect.stop();
     }
+}
 
-    // Collapse "-0.0" so equality checks and the JS literal stay canonical.
-    if value == 0.0 {
+/// Returns whether a vibration frame requests stopping rather than playing.
+fn should_stop_rumble(frame: &VibrationFrame) -> bool {
+    frame.duration_ms == 0
+        || (frame.left_motor_percent <= 0.0
+            && frame.right_motor_percent <= 0.0
+            && frame.left_trigger_motor_percent <= 0.0
+            && frame.right_trigger_motor_percent <= 0.0)
+}
+
+/// Derives D-pad state from hat axes OR alternate D-pad button codes.
+fn dpad_state(keys: &AttributeSet<KeyCode>, hat_x: i32, hat_y: i32) -> DpadState {
+    DpadState {
+        up: hat_y < 0 || keys.contains(KeyCode::BTN_DPAD_UP),
+        down: hat_y > 0 || keys.contains(KeyCode::BTN_DPAD_DOWN),
+        left: hat_x < 0 || keys.contains(KeyCode::BTN_DPAD_LEFT),
+        right: hat_x > 0 || keys.contains(KeyCode::BTN_DPAD_RIGHT),
+    }
+}
+
+/// Builds a normalized gamepad snapshot from raw evdev button and axis state.
+fn build_gamepad_state(
+    index: u8,
+    keys: &AttributeSet<KeyCode>,
+    raw: RawAxes,
+    positional: bool,
+) -> GamepadState {
+    let (x_key, y_key) = if positional {
+        (KeyCode::BTN_WEST, KeyCode::BTN_NORTH)
+    } else {
+        (KeyCode::BTN_NORTH, KeyCode::BTN_WEST)
+    };
+    let trigger = |axis: Option<(i32, i32, i32)>, button: KeyCode| match axis {
+        Some((value, min, max)) if max > min => normalize_evdev_trigger(value, min, max),
+        _ if keys.contains(button) => 1.0,
+        _ => 0.0,
+    };
+    let dpad = dpad_state(keys, raw.hat_x, raw.hat_y);
+    GamepadState {
+        index,
+        nexus: keys.contains(KeyCode::BTN_MODE),
+        menu: keys.contains(KeyCode::BTN_START),
+        view: keys.contains(KeyCode::BTN_SELECT),
+        a: keys.contains(KeyCode::BTN_SOUTH),
+        b: keys.contains(KeyCode::BTN_EAST),
+        x: keys.contains(x_key),
+        y: keys.contains(y_key),
+        dpad_up: dpad.up,
+        dpad_down: dpad.down,
+        dpad_left: dpad.left,
+        dpad_right: dpad.right,
+        lb: keys.contains(KeyCode::BTN_TL),
+        rb: keys.contains(KeyCode::BTN_TR),
+        ls: keys.contains(KeyCode::BTN_THUMBL),
+        rs: keys.contains(KeyCode::BTN_THUMBR),
+        lx: normalize_evdev_axis(raw.lx.0, raw.lx.1, raw.lx.2, STICK_DEADZONE),
+        // Linux Y axes are positive down; GamepadState uses up = positive.
+        ly: invert_axis(normalize_evdev_axis(
+            raw.ly.0,
+            raw.ly.1,
+            raw.ly.2,
+            STICK_DEADZONE,
+        )),
+        rx: normalize_evdev_axis(raw.rx.0, raw.rx.1, raw.rx.2, STICK_DEADZONE),
+        ry: invert_axis(normalize_evdev_axis(
+            raw.ry.0,
+            raw.ry.1,
+            raw.ry.2,
+            STICK_DEADZONE,
+        )),
+        lt: trigger(raw.lt, KeyCode::BTN_TL2),
+        rt: trigger(raw.rt, KeyCode::BTN_TR2),
+    }
+}
+
+/// Classifies an evdev device as a gamepad controller.
+fn is_gamepad(device: &Device) -> bool {
+    let has_buttons = device.supported_keys().is_some_and(|keys| {
+        keys.contains(KeyCode::BTN_SOUTH)
+            || keys.contains(KeyCode::BTN_EAST)
+            || keys.contains(KeyCode::BTN_NORTH)
+            || keys.contains(KeyCode::BTN_WEST)
+    });
+    let has_axes = device.supported_absolute_axes().is_some_and(|axes| {
+        axes.contains(AbsoluteAxisCode::ABS_X) || axes.contains(AbsoluteAxisCode::ABS_RX)
+    });
+    has_buttons && has_axes
+}
+
+/// Linux rumble has no trigger motors, so their intensity joins the weak motor.
+fn weak_motor_percent(frame: &VibrationFrame) -> f32 {
+    (frame.right_motor_percent
+        + 0.5 * (frame.left_trigger_motor_percent + frame.right_trigger_motor_percent))
+        .clamp(0.0, 1.0)
+}
+
+/// Converts a motor percentage to a force-feedback magnitude.
+fn motor_magnitude(percent: f32) -> u16 {
+    if percent.is_nan() {
+        return 0;
+    }
+    (percent.clamp(0.0, 1.0) * 65535.0) as u16
+}
+
+/// Flips an axis sign while keeping resting zero positive.
+fn invert_axis(value: f32) -> f32 {
+    if (value.to_bits() & 0x7fff_ffff) == 0 {
         0.0
     } else {
-        value
+        -value
     }
 }
 
-/// Normalises a raw trigger axis to `0.0..=1.0` and rejects rest jitter.
-fn normalize_trigger(raw: u8) -> f32 {
-    if raw < TRIGGER_NOISE_FLOOR {
+/// Normalizes a raw evdev stick axis to `-1.0..=1.0` with deadzone rescaling.
+pub fn normalize_evdev_axis(value: i32, min: i32, max: i32, deadzone: f32) -> f32 {
+    if max <= min {
         return 0.0;
     }
 
-    (f32::from(raw) / 255.0).clamp(0.0, 1.0)
-}
-
-/// Returns `true` when `main_hwnd` owns the foreground window.
-///
-/// A zero handle means "no window tracking"; the bridge then behaves as if the
-/// application were always focused.
-fn is_window_foreground(main_hwnd: isize) -> bool {
-    if main_hwnd == 0 {
-        return true;
+    let center = ((min as f32) + (max as f32)) * 0.5;
+    let half_range = ((max as f32) - (min as f32)) * 0.5;
+    if half_range <= 0.0 {
+        return 0.0;
     }
 
-    let target = HWND(main_hwnd as *mut c_void);
+    let normalized = ((value as f32 - center) / half_range).clamp(-1.0, 1.0);
 
-    unsafe {
-        let foreground = GetForegroundWindow();
-        !foreground.is_invalid() && (foreground == target || IsChild(target, foreground).as_bool())
-    }
-}
-
-/// Returns `true` when `slot` should be polled on this iteration.
-///
-/// Connected slots and slot 0 are polled every tick. When at least one pad
-/// is connected, disconnected secondary slots are only probed every
-/// [`DISCONNECTED_SLOT_POLL_INTERVAL`] iterations so a second controller is
-/// still detected quickly without paying for failed XInput calls every tick.
-fn should_poll_slot(slot: usize, was_connected: bool, any_connected: bool, cycle: u32) -> bool {
-    was_connected || !any_connected || slot == 0 || cycle % DISCONNECTED_SLOT_POLL_INTERVAL == 0
-}
-
-/// `XInputGetStateEx` from `xinput1_4.dll` ordinal 100.
-type XInputGetStateExFn = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
-
-/// Lazily resolved ordinal-100 entry point; `Some(None)` means unsupported.
-static XINPUT_GET_STATE_EX: OnceLock<Option<XInputGetStateExFn>> = OnceLock::new();
-
-fn xinput_get_state_ex() -> Option<XInputGetStateExFn> {
-    *XINPUT_GET_STATE_EX.get_or_init(|| {
-        // The loader keeps the module mapped for the lifetime of the process,
-        // so the module handle itself is intentionally not stored.
-        let module = unsafe { LoadLibraryW(w!("xinput1_4.dll")) }.ok()?;
-        let proc = unsafe { GetProcAddress(module, PCSTR::from_raw(100usize as *const u8)) }?;
-
-        Some(unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateExFn>(proc)
-        })
-    })
-}
-
-/// Polls one slot. `None` means the slot is empty (or the query failed).
-fn poll_xinput_slot(index: u32) -> Option<XINPUT_STATE> {
-    let mut state = XINPUT_STATE::default();
-
-    let result = match xinput_get_state_ex() {
-        Some(get_state_ex) => unsafe { get_state_ex(index, &mut state) },
-        None => unsafe { XInputGetState(index, &mut state) },
+    let deadzone = if deadzone.is_nan() || deadzone <= 0.0 {
+        0.0
+    } else if deadzone >= 1.0 {
+        return 0.0;
+    } else {
+        deadzone
     };
 
-    (result == 0).then_some(state)
-}
+    let magnitude = normalized.abs();
+    if magnitude <= deadzone {
+        return 0.0;
+    }
 
-fn snapshot_from_state(index: u8, state: &XINPUT_STATE) -> GamepadSnapshot {
-    let gamepad = &state.Gamepad;
-
-    GamepadSnapshot {
-        index,
-        connected: true,
-        buttons_mask: map_xinput_buttons(
-            gamepad.wButtons.0,
-            gamepad.bLeftTrigger,
-            gamepad.bRightTrigger,
-        ),
-        lt: normalize_trigger(gamepad.bLeftTrigger),
-        rt: normalize_trigger(gamepad.bRightTrigger),
-        lx: normalize_stick(gamepad.sThumbLX, false),
-        ly: normalize_stick(gamepad.sThumbLY, true),
-        rx: normalize_stick(gamepad.sThumbRX, false),
-        ry: normalize_stick(gamepad.sThumbRY, true),
+    let rescaled = ((magnitude - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+    if normalized.is_sign_negative() {
+        -rescaled
+    } else {
+        rescaled
     }
 }
 
-fn motor_speed(strength: f32) -> u16 {
-    (strength.clamp(0.0, 1.0) * 65535.0).round() as u16
-}
-
-/// Returns `true` only when shared memory is mapped and marked ready.
-///
-/// When the consumer cannot safely read the shared buffer it clears the ready
-/// flag so the worker falls back to full IPC snapshots.
-fn use_shm_fast_path(has_shm: bool, shm_ready: bool) -> bool {
-    has_shm && shm_ready
-}
-
-fn apply_rumble(index: u32, left: u16, right: u16) {
-    let vibration = XINPUT_VIBRATION {
-        wLeftMotorSpeed: left,
-        wRightMotorSpeed: right,
-    };
-
-    unsafe {
-        let _ = XInputSetState(index, &vibration);
+/// Normalizes a raw evdev trigger axis to `0.0..=1.0`.
+pub fn normalize_evdev_trigger(value: i32, min: i32, max: i32) -> f32 {
+    if max <= min {
+        return 0.0;
     }
-}
-
-/// Deadline at which a rumble effect ends; `None` means it runs until replaced.
-fn rumble_deadline(start: Instant, duration_ms: u32) -> Option<Instant> {
-    (duration_ms > 0).then(|| start + Duration::from_millis(u64::from(duration_ms)))
-}
-
-/// Bumps the wake generation and wakes the polling thread.
-///
-/// Every public mutation funnels through here so a sleeping worker reacts to
-/// the change immediately instead of waiting out its poll interval.
-fn notify_wake(wake: &(Mutex<u64>, Condvar)) {
-    let (lock, cvar) = wake;
-    let mut gen_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *gen_guard = gen_guard.wrapping_add(1);
-    cvar.notify_one();
-}
-
-/// Rumble command published by the caller and consumed by the polling thread.
-///
-/// `generation` lets the thread detect new commands without any extra channel:
-/// it only reacts when the counter changes.
-#[derive(Clone, Copy, Debug, Default)]
-struct RumbleRequest {
-    generation: u64,
-    strong: f32,
-    weak: f32,
-    duration_ms: u32,
-    start_delay_ms: u32,
-    stop: bool,
-}
-
-/// Per-slot rumble schedule owned exclusively by the polling thread.
-#[derive(Clone, Copy, Debug, Default)]
-struct RumbleSlot {
-    seen_generation: u64,
-    pending: Option<(Instant, u16, u16, u32)>,
-    end_at: Option<Instant>,
-    active: bool,
-}
-
-/// Background poller state, consumed by [`GamepadBridge::start`].
-struct Worker {
-    main_hwnd: isize,
-    shm: Option<GamepadShmView>,
-    shm_ready: Arc<AtomicBool>,
-    on_event: Box<dyn Fn(GamepadMessage) + Send>,
-    streaming: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    resync: Arc<AtomicBool>,
-    requests: Arc<Mutex<[RumbleRequest; SLOT_COUNT]>>,
-    wake: Arc<(Mutex<u64>, Condvar)>,
-    last_key: [Option<QuantKey>; SLOT_COUNT],
-    was_connected: [bool; SLOT_COUNT],
-    was_foreground: bool,
-    rumble: [RumbleSlot; SLOT_COUNT],
-}
-
-impl Worker {
-    fn run(mut self) {
-        let mut cycle: u32 = 0;
-        let mut foreground = is_window_foreground(self.main_hwnd);
-
-        while !self.stop.load(Ordering::Relaxed) {
-            let wake_gen = self.current_wake_gen();
-            let streaming = self.streaming.load(Ordering::Relaxed);
-            let force_resync = self.resync.swap(false, Ordering::Relaxed);
-            let any_connected_before = self.was_connected.iter().any(|&c| c);
-
-            // Check focus on every iteration except the fast streaming path
-            // (8 ms, pad connected, window currently focused), where the
-            // full check is throttled to FOREGROUND_CHECK_INTERVAL cycles.
-            if !foreground
-                || !streaming
-                || !any_connected_before
-                || cycle % FOREGROUND_CHECK_INTERVAL == 0
-            {
-                foreground = is_window_foreground(self.main_hwnd);
-            }
-
-            if self.was_foreground && !foreground {
-                self.suspend_inputs();
-            }
-            self.was_foreground = foreground;
-
-            let any_connected =
-                self.poll_slots(foreground, force_resync, cycle, any_connected_before);
-
-            if foreground {
-                self.tick_rumble();
-            }
-
-            let fast_shm =
-                use_shm_fast_path(self.shm.is_some(), self.shm_ready.load(Ordering::Relaxed));
-            let sleep_ms = match (any_connected, foreground, streaming, fast_shm) {
-                (false, _, _, _) => 500,
-                (true, false, _, _) => 50,
-                (true, true, true, true) => 8,
-                (true, true, _, false) => 16,
-                (true, true, false, true) => 16,
-            };
-
-            cycle = cycle.wrapping_add(1);
-            self.wait(sleep_ms, wake_gen);
-        }
-
-        self.clear_all_motors();
-    }
-
-    /// Neutralises every pad and kills rumble when the window loses focus.
-    fn suspend_inputs(&mut self) {
-        self.clear_all_motors();
-
-        for slot in 0..SLOT_COUNT {
-            if self.was_connected[slot] {
-                let neutral = GamepadSnapshot::neutral(slot as u8, true);
-                self.last_key[slot] = Some(quantized_key(&neutral));
-                self.emit_snapshot(neutral, false);
-            }
-        }
-    }
-
-    /// Polls every slot and forwards change-driven snapshots.
-    ///
-    /// Returns `true` when at least one controller is connected.
-    fn poll_slots(
-        &mut self,
-        foreground: bool,
-        force_resync: bool,
-        cycle: u32,
-        any_connected_before: bool,
-    ) -> bool {
-        let mut any_connected = false;
-
-        for slot in 0..SLOT_COUNT {
-            if !should_poll_slot(slot, self.was_connected[slot], any_connected_before, cycle) {
-                continue;
-            }
-
-            let user_index = slot as u32;
-
-            let Some(state) = poll_xinput_slot(user_index) else {
-                self.release_motor(user_index);
-
-                if self.was_connected[slot] {
-                    self.was_connected[slot] = false;
-                    self.last_key[slot] = None;
-                    self.emit_snapshot(GamepadSnapshot::neutral(slot as u8, false), true);
-                }
-
-                continue;
-            };
-
-            any_connected = true;
-
-            if !foreground {
-                self.release_motor(user_index);
-
-                if force_resync || !self.was_connected[slot] {
-                    self.was_connected[slot] = true;
-                    self.last_key[slot] = None;
-                    self.emit_snapshot(GamepadSnapshot::neutral(slot as u8, true), true);
-                }
-
-                continue;
-            }
-
-            let snapshot = snapshot_from_state(slot as u8, &state);
-            let key = quantized_key(&snapshot);
-            let connection_changed = force_resync || !self.was_connected[slot];
-
-            if connection_changed || self.last_key[slot] != Some(key) {
-                self.was_connected[slot] = true;
-                self.last_key[slot] = Some(key);
-                self.emit_snapshot(snapshot, connection_changed);
-            }
-        }
-
-        any_connected
-    }
-
-    /// Advances pending/active/expired rumble effects for every slot.
-    fn tick_rumble(&mut self) {
-        let requests = *self.lock_requests();
-        let now = Instant::now();
-
-        for (slot, (request, rumble)) in requests
-            .iter()
-            .copied()
-            .zip(self.rumble.iter_mut())
-            .enumerate()
-        {
-            if request.generation != rumble.seen_generation {
-                rumble.seen_generation = request.generation;
-                rumble.pending = None;
-                rumble.end_at = None;
-
-                let left = motor_speed(request.strong);
-                let right = motor_speed(request.weak);
-
-                if request.stop || request.duration_ms == 0 || (left == 0 && right == 0) {
-                    if rumble.active {
-                        rumble.active = false;
-                        apply_rumble(slot as u32, 0, 0);
-                    }
-                } else if request.start_delay_ms == 0 {
-                    rumble.active = true;
-                    apply_rumble(slot as u32, left, right);
-                    rumble.end_at = rumble_deadline(now, request.duration_ms);
-                } else {
-                    // Stop any currently running effect while waiting for the
-                    // delayed request so the motors do not keep spinning.
-                    if rumble.active {
-                        apply_rumble(slot as u32, 0, 0);
-                        rumble.active = false;
-                        rumble.end_at = None;
-                    }
-                    rumble.pending = Some((
-                        now + Duration::from_millis(u64::from(request.start_delay_ms)),
-                        left,
-                        right,
-                        request.duration_ms,
-                    ));
-                }
-            }
-
-            if let Some((start_at, left, right, duration_ms)) = rumble.pending {
-                if now >= start_at {
-                    rumble.pending = None;
-                    rumble.active = true;
-                    apply_rumble(slot as u32, left, right);
-                    rumble.end_at = rumble_deadline(now, duration_ms);
-                }
-            }
-
-            if let Some(deadline) = rumble.end_at {
-                if now >= deadline {
-                    rumble.end_at = None;
-
-                    if rumble.active {
-                        rumble.active = false;
-                        apply_rumble(slot as u32, 0, 0);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Stops one slot's motors and discards any pending effect for it.
-    fn release_motor(&mut self, user_index: u32) {
-        let slot = user_index as usize;
-        let generation = self.request_generation(slot);
-        let rumble = &mut self.rumble[slot];
-
-        let spinning = rumble.active || rumble.pending.is_some() || rumble.end_at.is_some();
-
-        rumble.seen_generation = generation;
-        rumble.pending = None;
-        rumble.end_at = None;
-        rumble.active = false;
-
-        if spinning {
-            apply_rumble(user_index, 0, 0);
-        }
-    }
-
-    fn clear_all_motors(&mut self) {
-        for slot in 0..SLOT_COUNT {
-            self.release_motor(slot as u32);
-        }
-    }
-
-    /// Publishes one snapshot, preferring the zero-IPC shared buffer.
-    ///
-    /// With shared memory active, routine input updates never cross the IPC
-    /// boundary; only connection transitions are posted to the page so it can
-    /// rebuild its `Gamepad` objects. Without shared memory every snapshot is
-    /// posted as a fallback wire message.
-    fn emit_snapshot(&self, snapshot: GamepadSnapshot, notify_connection: bool) {
-        let fast_shm =
-            use_shm_fast_path(self.shm.is_some(), self.shm_ready.load(Ordering::Relaxed));
-
-        if fast_shm {
-            if let Some(shm) = &self.shm {
-                shm.write_slot(&snapshot);
-                if notify_connection {
-                    (self.on_event)(GamepadMessage::ConnectionChanged {
-                        index: snapshot.index,
-                        connected: snapshot.connected,
-                    });
-                }
-            }
-        } else {
-            // The fallback snapshot carries the connection state itself, so
-            // transitions do not need a separate message.
-            (self.on_event)(GamepadMessage::FallbackSnapshot(snapshot));
-        }
-    }
-
-    fn lock_requests(&self) -> MutexGuard<'_, [RumbleRequest; SLOT_COUNT]> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn request_generation(&self, slot: usize) -> u64 {
-        self.lock_requests()[slot].generation
-    }
-
-    /// Snapshot of the wake generation, captured before each poll round.
-    fn current_wake_gen(&self) -> u64 {
-        *self.wake.0.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Sleeps until the deadline or until a caller bumps the wake generation.
-    ///
-    /// `wake_gen` is the generation captured before the last poll round, so a
-    /// notification that arrives mid-poll is never lost: the condition observes
-    /// the new generation immediately and returns without sleeping.
-    fn wait(&self, total_ms: u64, wake_gen: u64) {
-        if total_ms == 0 || self.stop.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let (lock, cvar) = &*self.wake;
-        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(total_ms), |current_gen| {
-            *current_gen == wake_gen && !self.stop.load(Ordering::Relaxed)
-        });
-    }
-}
-
-/// Owns the XInput polling thread.
-///
-/// Dropping the bridge stops the thread and clears every rumble motor.
-pub struct GamepadBridge {
-    streaming: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    resync: Arc<AtomicBool>,
-    shm_ready: Arc<AtomicBool>,
-    requests: Arc<Mutex<[RumbleRequest; SLOT_COUNT]>>,
-    wake: Arc<(Mutex<u64>, Condvar)>,
-    worker: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl GamepadBridge {
-    /// Spawns the polling thread.
-    ///
-    /// `main_hwnd` is the top-level window handle used for foreground
-    /// detection; pass `0` to forward input unconditionally. When `shm` is
-    /// `Some`, snapshots are written straight into that shared buffer and
-    /// `on_event` only receives connection transitions; when it is `None`, every
-    /// snapshot is delivered to `on_event` as a [`GamepadMessage::FallbackSnapshot`].
-    pub fn start<F>(main_hwnd: isize, shm: Option<GamepadShmView>, on_event: F) -> Self
-    where
-        F: Fn(GamepadMessage) + Send + 'static,
-    {
-        let streaming = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let resync = Arc::new(AtomicBool::new(false));
-        let shm_ready = Arc::new(AtomicBool::new(true));
-        let requests = Arc::new(Mutex::new([RumbleRequest::default(); SLOT_COUNT]));
-        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-
-        let worker = Worker {
-            main_hwnd,
-            shm,
-            shm_ready: Arc::clone(&shm_ready),
-            on_event: Box::new(on_event),
-            streaming: Arc::clone(&streaming),
-            stop: Arc::clone(&stop),
-            resync: Arc::clone(&resync),
-            requests: Arc::clone(&requests),
-            wake: Arc::clone(&wake),
-            last_key: [None; SLOT_COUNT],
-            was_connected: [false; SLOT_COUNT],
-            was_foreground: false,
-            rumble: [RumbleSlot::default(); SLOT_COUNT],
-        };
-
-        let handle = thread::Builder::new()
-            .name("the-box-xinput".into())
-            .spawn(move || worker.run())
-            .ok();
-
-        Self {
-            streaming,
-            stop,
-            resync,
-            shm_ready,
-            requests,
-            wake,
-            worker: Mutex::new(handle),
-        }
-    }
-
-    /// Tells the poller whether a stream is running (switches it to the fast
-    /// 8 ms cadence).
-    pub fn set_streaming(&self, active: bool) {
-        self.streaming.store(active, Ordering::Relaxed);
-        notify_wake(&self.wake);
-    }
-
-    /// Switches between the shared-memory fast path and the IPC fallback.
-    pub fn set_shm_ready(&self, ready: bool) {
-        self.shm_ready.store(ready, Ordering::Relaxed);
-    }
-
-    /// Forces the next poll to re-emit every connected pad even if unchanged.
-    pub fn resync_all(&self) {
-        self.resync.store(true, Ordering::Relaxed);
-        notify_wake(&self.wake);
-    }
-
-    /// Queues a rumble effect on one slot.
-    ///
-    /// `strong` drives the left (low-frequency) motor and `weak` the right
-    /// (high-frequency) one. A `duration_ms` of `0` keeps the effect running
-    /// until it is replaced or stopped.
-    pub fn set_rumble(
-        &self,
-        index: u32,
-        strong: f32,
-        weak: f32,
-        duration_ms: u32,
-        start_delay_ms: u32,
-    ) {
-        if index as usize >= SLOT_COUNT {
-            return;
-        }
-
-        let mut requests = self.lock_requests();
-        let slot = &mut requests[index as usize];
-        let generation = slot.generation.wrapping_add(1);
-
-        *slot = RumbleRequest {
-            generation,
-            strong,
-            weak,
-            duration_ms,
-            start_delay_ms,
-            stop: false,
-        };
-
-        drop(requests);
-        notify_wake(&self.wake);
-    }
-
-    /// Stops the motors on every slot and cancels queued effects.
-    pub fn stop_all_rumble(&self) {
-        let mut requests = self.lock_requests();
-
-        for slot in requests.iter_mut() {
-            slot.generation = slot.generation.wrapping_add(1);
-            slot.strong = 0.0;
-            slot.weak = 0.0;
-            slot.duration_ms = 0;
-            slot.start_delay_ms = 0;
-            slot.stop = true;
-        }
-
-        drop(requests);
-        notify_wake(&self.wake);
-    }
-
-    /// Stops the polling thread. Safe to call more than once.
-    pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        notify_wake(&self.wake);
-
-        let mut guard = self
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if let Some(handle) = guard.take() {
-            // Joining from the poller thread itself would deadlock; the thread
-            // has already observed `stop` in that case.
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn lock_requests(&self) -> MutexGuard<'_, [RumbleRequest; SLOT_COUNT]> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-impl Drop for GamepadBridge {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+    let range = (max as f32) - (min as f32);
+    ((value as f32 - min as f32) / range).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -933,241 +771,305 @@ mod tests {
     use super::*;
 
     #[test]
-    fn button_mapping_matches_w3c_standard() {
-        let map = |buttons: u16| map_xinput_buttons(buttons, 0, 0);
-
-        assert_eq!(map(0), 0);
-        assert_eq!(map(0x1000), 1, "A");
-        assert_eq!(map(0x2000), 1 << 1, "B");
-        assert_eq!(map(0x4000), 1 << 2, "X");
-        assert_eq!(map(0x8000), 1 << 3, "Y");
-        assert_eq!(map(0x0100), 1 << 4, "left shoulder");
-        assert_eq!(map(0x0200), 1 << 5, "right shoulder");
-        assert_eq!(map(0x0020), 1 << 8, "back");
-        assert_eq!(map(0x0010), 1 << 9, "start");
-        assert_eq!(map(0x0040), 1 << 10, "left thumb");
-        assert_eq!(map(0x0080), 1 << 11, "right thumb");
-        assert_eq!(map(0x0001), 1 << 12, "d-pad up");
-        assert_eq!(map(0x0002), 1 << 13, "d-pad down");
-        assert_eq!(map(0x0004), 1 << 14, "d-pad left");
-        assert_eq!(map(0x0008), 1 << 15, "d-pad right");
-        assert_eq!(map(XINPUT_GAMEPAD_GUIDE), 1 << 16, "guide");
-
-        // Triggers only become digital buttons above the XInput threshold.
-        let trigger_bits = (1 << 6) | (1 << 7);
-        assert_eq!(map_xinput_buttons(0, 30, 30) & trigger_bits, 0);
-        assert_eq!(
-            map_xinput_buttons(0, 31, 31) & trigger_bits,
-            (1 << 6) | (1 << 7)
-        );
-
-        // Combined presses accumulate without interfering with each other.
-        assert_eq!(map(0x1000 | 0x0010), 1 | (1 << 9));
+    fn view_and_menu_ask_for_the_app_once_per_hold() {
+        let start = Instant::now();
+        let mut combo = AppMenuCombo::default();
+        let both = [GamepadState {
+            view: true,
+            menu: true,
+            ..GamepadState::default()
+        }];
+        let one = [GamepadState {
+            menu: true,
+            ..GamepadState::default()
+        }];
+        assert!(!combo.step(&one, start));
+        assert!(!combo.is_pending());
+        assert!(!combo.step(&both, start));
+        assert!(combo.is_pending());
+        assert!(!combo.step(&both, start + APP_MENU_HOLD / 2));
+        assert!(combo.step(&both, start + APP_MENU_HOLD));
+        assert!(!combo.step(&both, start + APP_MENU_HOLD * 3));
+        assert!(!combo.is_pending());
+        // Letting go early starts over.
+        assert!(!combo.step(&one, start + APP_MENU_HOLD * 4));
+        assert!(!combo.step(&both, start + APP_MENU_HOLD * 5));
+        assert!(!combo.step(&one, start + APP_MENU_HOLD * 6));
     }
 
-    #[test]
-    fn stick_normalization_inverts_y_and_filters_rest_noise() {
-        assert_eq!(normalize_stick(0, false), 0.0);
-        assert_eq!(normalize_stick(1_599, false), 0.0);
-        assert_eq!(normalize_stick(-1_599, false), 0.0);
-        assert_eq!(normalize_stick(-1_599, true), 0.0);
-        assert_eq!(normalize_stick(0, true), 0.0);
+    fn assert_send_sync<T: Send + Sync>() {}
 
-        // Outside the dead-zone the sign is preserved ...
-        assert!(normalize_stick(1_600, false) > 0.0);
-        assert!(normalize_stick(-1_600, false) < 0.0);
-
-        // ... and inverted for the Y axes: up is negative, down is positive.
-        assert!(normalize_stick(1_600, true) < 0.0);
-        assert!(normalize_stick(-1_600, true) > 0.0);
-
-        assert_eq!(normalize_stick(i16::MAX, false), 1.0);
-        assert_eq!(normalize_stick(i16::MIN, false), -1.0);
-        assert_eq!(normalize_stick(i16::MAX, true), -1.0);
-
-        // Trigger noise floor and full-scale mapping.
-        assert_eq!(normalize_trigger(0), 0.0);
-        assert_eq!(normalize_trigger(2), 0.0);
-        assert!(normalize_trigger(3) > 0.0);
-        assert_eq!(normalize_trigger(255), 1.0);
-    }
-
-    #[test]
-    fn wire_message_formats_connection_and_fallback() {
-        assert_eq!(
-            GamepadMessage::ConnectionChanged {
-                index: 3,
-                connected: true,
-            }
-            .to_wire_message(),
-            "xrs_gp_conn:3:1"
-        );
-        assert_eq!(
-            GamepadMessage::ConnectionChanged {
-                index: 0,
-                connected: false,
-            }
-            .to_wire_message(),
-            "xrs_gp_conn:0:0"
-        );
-
-        let snapshot = GamepadSnapshot {
-            index: 1,
-            connected: false,
-            buttons_mask: 5,
-            lt: 1.0,
-            rt: 0.0,
-            lx: 0.25,
-            ly: -0.5,
-            rx: 0.0,
-            ry: 0.000_01,
-        };
-        assert_eq!(
-            GamepadMessage::FallbackSnapshot(snapshot).to_wire_message(),
-            "xrs_gp:1,0,5,1,0,0.25,-0.5,0,0"
-        );
-
-        // Axis formatting never leaves trailing zeros or a dangling dot.
-        assert_eq!(fmt_axis(0.0), "0");
-        assert_eq!(fmt_axis(-0.0), "0");
-        assert_eq!(fmt_axis(0.000_49), "0");
-        assert_eq!(fmt_axis(1.0), "1");
-        assert_eq!(fmt_axis(-1.0), "-1");
-        assert_eq!(fmt_axis(0.5), "0.5");
-        assert_eq!(fmt_axis(0.333_33), "0.3333");
-    }
-
-    #[test]
-    fn shm_write_slot_encodes_seqlock_and_ieee754_axes() {
-        let mut raw = [0u32; GAMEPAD_SHM_WORDS];
-        // Safety: `raw` is 4-byte aligned, exactly `GAMEPAD_SHM_BYTES` long and
-        // outlives the view.
-        let view = unsafe { GamepadShmView::from_raw(raw.as_mut_ptr().cast::<u8>()) };
-
-        let snapshot = GamepadSnapshot {
-            index: 1,
-            connected: true,
-            buttons_mask: 1 | (1 << 16),
-            lt: 0.5,
-            rt: 0.25,
-            lx: -0.75,
-            ly: 0.5,
-            rx: 0.125,
-            ry: -1.0,
-        };
-
-        view.write_slot(&snapshot);
-
-        let base = GAMEPAD_SHM_SLOT_U32S;
-        assert_eq!(raw[base], 2, "sequence is even once the write completes");
-        assert_eq!(raw[base + 1], 1);
-        assert_eq!(raw[base + 2], snapshot.buttons_mask);
-        assert_eq!(f32::from_bits(raw[base + 3]), 0.5);
-        assert_eq!(f32::from_bits(raw[base + 4]), 0.25);
-        assert_eq!(f32::from_bits(raw[base + 5]), -0.75);
-        assert_eq!(f32::from_bits(raw[base + 6]), 0.5);
-        assert_eq!(f32::from_bits(raw[base + 7]), 0.125);
-        assert_eq!(f32::from_bits(raw[base + 8]), -1.0);
-        assert_eq!(raw[base + 9], 1);
-
-        // A second write advances both the sequence and the change counter.
-        view.write_slot(&snapshot);
-        assert_eq!(raw[base], 4);
-        assert_eq!(raw[base + 9], 2);
-    }
-
-    #[test]
-    fn resting_controller_key_matches_neutral_snapshot() {
-        let state = XINPUT_STATE::default();
-        let snapshot = snapshot_from_state(0, &state);
-
-        assert_eq!(snapshot.buttons_mask, 0);
-        assert!(snapshot.lt == 0.0 && snapshot.rt == 0.0);
-        assert_eq!(
-            quantized_key(&snapshot),
-            quantized_key(&GamepadSnapshot::neutral(0, true))
-        );
-    }
-
-    #[test]
-    fn should_poll_slot_keeps_connected_slots_every_tick() {
-        for cycle in 0..64 {
-            for slot in 0..SLOT_COUNT {
-                assert!(should_poll_slot(slot, true, true, cycle));
-                assert!(should_poll_slot(slot, true, false, cycle));
-            }
-        }
-    }
-
-    #[test]
-    fn should_poll_slot_probes_all_slots_when_no_pad_connected() {
-        for cycle in 0..64 {
-            for slot in 0..SLOT_COUNT {
-                assert!(should_poll_slot(slot, false, false, cycle));
-            }
-        }
-    }
-
-    #[test]
-    fn should_poll_slot_always_polls_slot_zero() {
-        for cycle in 0..64 {
-            assert!(should_poll_slot(0, false, true, cycle));
-        }
-    }
-
-    #[test]
-    fn should_poll_slot_throttles_disconnected_secondary_slots() {
-        for slot in 1..SLOT_COUNT {
-            for cycle in 0..64 {
-                assert_eq!(
-                    should_poll_slot(slot, false, true, cycle),
-                    cycle % DISCONNECTED_SLOT_POLL_INTERVAL == 0,
-                    "slot {slot} cycle {cycle}"
-                );
-            }
-
-            assert!(should_poll_slot(slot, false, true, 0));
-            assert!(should_poll_slot(slot, false, true, 16));
-            assert!(should_poll_slot(slot, false, true, 32));
-            assert!(!should_poll_slot(slot, false, true, 1));
-            assert!(!should_poll_slot(slot, false, true, 15));
-            assert!(!should_poll_slot(slot, false, true, 17));
-        }
-    }
-
-    #[test]
-    fn rumble_motor_speed_clamps_and_scales() {
-        assert_eq!(motor_speed(0.0), 0);
-        assert_eq!(motor_speed(1.0), 65535);
-        assert_eq!(motor_speed(-0.5), 0);
-        assert_eq!(motor_speed(2.0), 65535);
-        assert_eq!(motor_speed(0.5), 32768);
-    }
-
-    #[test]
-    fn shared_memory_fast_path_requires_mapping_and_ready_flag() {
-        assert!(use_shm_fast_path(true, true));
-        assert!(!use_shm_fast_path(true, false));
-        assert!(!use_shm_fast_path(false, true));
-        assert!(!use_shm_fast_path(false, false));
-    }
-
-    #[test]
-    fn shutdown_wakes_sleeping_worker_immediately() {
-        let bridge = GamepadBridge::start(0, None, |_| {});
-
-        // Give the poller time to finish its first round and block in the
-        // 500 ms idle wait, so the measurement below really exercises the
-        // condvar instead of the initial poll.
-        thread::sleep(Duration::from_millis(20));
-
-        let started = Instant::now();
-        bridge.shutdown();
-        let elapsed = started.elapsed();
-
+    fn approx(actual: f32, expected: f32) {
         assert!(
-            elapsed < Duration::from_millis(200),
-            "shutdown should wake the sleeping worker instantly, took {elapsed:?}"
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn manager_is_send_and_sync() {
+        assert_send_sync::<GamepadManager>();
+    }
+
+    #[test]
+    fn axis_normalization_center_and_extremes() {
+        approx(normalize_evdev_axis(0, -32767, 32767, 0.06), 0.0);
+        approx(normalize_evdev_axis(32767, -32767, 32767, 0.06), 1.0);
+        approx(normalize_evdev_axis(-32767, -32767, 32767, 0.06), -1.0);
+
+        // Typical xpad range with an asymmetric center still rests at zero.
+        approx(normalize_evdev_axis(0, -32768, 32767, 0.06), 0.0);
+        approx(normalize_evdev_axis(32767, -32768, 32767, 0.06), 1.0);
+        approx(normalize_evdev_axis(-32768, -32768, 32767, 0.06), -1.0);
+
+        // Values beyond the reported range clamp.
+        approx(normalize_evdev_axis(40_000, -32767, 32767, 0.06), 1.0);
+        approx(normalize_evdev_axis(-40_000, -32767, 32767, 0.06), -1.0);
+    }
+
+    #[test]
+    fn axis_normalization_applies_deadzone_rescaling() {
+        // Inside the deadzone collapses to exactly zero.
+        approx(normalize_evdev_axis(1_500, -32767, 32767, 0.06), 0.0);
+        approx(normalize_evdev_axis(-1_500, -32767, 32767, 0.06), 0.0);
+
+        // Just outside the deadzone starts near zero and rescales smoothly.
+        let just_outside = normalize_evdev_axis(2_000, -32767, 32767, 0.06);
+        assert!(just_outside > 0.0 && just_outside < 0.01);
+
+        // The midpoint of the live range maps to 0.5.
+        let raw = (0.53f32 * 32767.0) as i32;
+        approx(normalize_evdev_axis(raw, -32767, 32767, 0.06), 0.5);
+        approx(normalize_evdev_axis(-raw, -32767, 32767, 0.06), -0.5);
+
+        // Zero deadzone preserves the full linear range.
+        approx(normalize_evdev_axis(16_383, -32767, 32767, 0.0), 0.5);
+    }
+
+    #[test]
+    fn axis_normalization_handles_degenerate_ranges() {
+        approx(normalize_evdev_axis(0, 0, 0, 0.06), 0.0);
+        approx(normalize_evdev_axis(100, 500, 500, 0.06), 0.0);
+        approx(normalize_evdev_axis(100, 500, 100, 0.06), 0.0);
+        approx(normalize_evdev_axis(100, 0, 100, 1.0), 0.0);
+    }
+
+    #[test]
+    fn trigger_normalization_maps_and_clamps() {
+        approx(normalize_evdev_trigger(0, 0, 1000), 0.0);
+        approx(normalize_evdev_trigger(250, 0, 1000), 0.25);
+        approx(normalize_evdev_trigger(500, 0, 1000), 0.5);
+        approx(normalize_evdev_trigger(1000, 0, 1000), 1.0);
+        approx(normalize_evdev_trigger(-50, 0, 1000), 0.0);
+        approx(normalize_evdev_trigger(1500, 0, 1000), 1.0);
+        approx(normalize_evdev_trigger(255, 0, 0), 0.0);
+    }
+
+    #[test]
+    fn deadzone_and_axis_extremes_with_zero_inversion() {
+        approx(normalize_evdev_axis(0, -32768, 32767, STICK_DEADZONE), 0.0);
+        approx(
+            normalize_evdev_axis(1000, -32768, 32767, STICK_DEADZONE),
+            0.0,
+        );
+        approx(
+            normalize_evdev_axis(32767, -32768, 32767, STICK_DEADZONE),
+            1.0,
+        );
+        approx(
+            normalize_evdev_axis(-32768, -32768, 32767, STICK_DEADZONE),
+            -1.0,
+        );
+        assert_eq!(invert_axis(0.0).to_bits(), 0.0f32.to_bits());
+        assert_eq!(invert_axis(-0.0).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn dpad_supports_hat_and_alternate_buttons() {
+        let keys = AttributeSet::<KeyCode>::new();
+        assert_eq!(dpad_state(&keys, 0, 0), DpadState::default());
+        assert_eq!(
+            dpad_state(&keys, -1, 0),
+            DpadState {
+                left: true,
+                ..DpadState::default()
+            }
+        );
+        assert_eq!(
+            dpad_state(&keys, 1, 0),
+            DpadState {
+                right: true,
+                ..DpadState::default()
+            }
+        );
+        assert_eq!(
+            dpad_state(&keys, 0, -1),
+            DpadState {
+                up: true,
+                ..DpadState::default()
+            }
+        );
+        assert_eq!(
+            dpad_state(&keys, 0, 1),
+            DpadState {
+                down: true,
+                ..DpadState::default()
+            }
+        );
+
+        let mut alternate = AttributeSet::<KeyCode>::new();
+        alternate.insert(KeyCode::BTN_DPAD_UP);
+        alternate.insert(KeyCode::BTN_DPAD_RIGHT);
+        assert_eq!(
+            dpad_state(&alternate, 0, 0),
+            DpadState {
+                up: true,
+                right: true,
+                ..DpadState::default()
+            }
+        );
+
+        // Hat axes and alternate buttons are OR'd together.
+        assert_eq!(
+            dpad_state(&alternate, 0, 1),
+            DpadState {
+                up: true,
+                down: true,
+                right: true,
+                left: false
+            }
+        );
+    }
+
+    #[test]
+    fn rumble_stop_detection_handles_zero_duration_and_zero_motors() {
+        let active = VibrationFrame {
+            gamepad_index: 0,
+            left_motor_percent: 0.5,
+            right_motor_percent: 0.0,
+            left_trigger_motor_percent: 0.0,
+            right_trigger_motor_percent: 0.0,
+            duration_ms: 100,
+            delay_ms: 0,
+            repeat: 0,
+        };
+        assert!(!should_stop_rumble(&active));
+
+        let zero_duration = VibrationFrame {
+            duration_ms: 0,
+            ..active
+        };
+        assert!(should_stop_rumble(&zero_duration));
+
+        let zero_motors = VibrationFrame {
+            duration_ms: 100,
+            ..VibrationFrame::default()
+        };
+        assert!(should_stop_rumble(&zero_motors));
+
+        let negative_motors = VibrationFrame {
+            left_motor_percent: -0.1,
+            right_motor_percent: -0.2,
+            left_trigger_motor_percent: -0.3,
+            right_trigger_motor_percent: -0.4,
+            duration_ms: 100,
+            ..VibrationFrame::default()
+        };
+        assert!(should_stop_rumble(&negative_motors));
+    }
+
+    fn layout_for(axes: &[AbsoluteAxisCode]) -> AxisLayout {
+        axis_layout(|code| axes.contains(&code))
+    }
+
+    #[test]
+    fn axis_layouts_cover_known_controller_profiles() {
+        use AbsoluteAxisCode as Axis;
+        let bluetooth = layout_for(&[Axis::ABS_Z, Axis::ABS_RZ, Axis::ABS_GAS, Axis::ABS_BRAKE]);
+        assert_eq!((bluetooth.rx, bluetooth.ry), (Axis::ABS_Z, Axis::ABS_RZ));
+        assert_eq!(bluetooth.lt, Some(Axis::ABS_BRAKE));
+        assert_eq!(bluetooth.rt, Some(Axis::ABS_GAS));
+
+        let usb = layout_for(&[Axis::ABS_RX, Axis::ABS_RY, Axis::ABS_Z, Axis::ABS_RZ]);
+        assert_eq!((usb.rx, usb.ry), (Axis::ABS_RX, Axis::ABS_RY));
+        assert_eq!((usb.lt, usb.rt), (Some(Axis::ABS_Z), Some(Axis::ABS_RZ)));
+
+        let switch = layout_for(&[Axis::ABS_RX, Axis::ABS_RY]);
+        assert_eq!((switch.rx, switch.ry), (Axis::ABS_RX, Axis::ABS_RY));
+        assert_eq!((switch.lt, switch.rt), (None, None));
+
+        let generic = layout_for(&[Axis::ABS_Z, Axis::ABS_RZ]);
+        assert_eq!((generic.rx, generic.ry), (Axis::ABS_Z, Axis::ABS_RZ));
+        assert_eq!((generic.lt, generic.rt), (None, None));
+    }
+
+    #[test]
+    fn north_and_west_follow_the_vendor_convention() {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::BTN_WEST);
+        let xbox = build_gamepad_state(0, &keys, RawAxes::default(), false);
+        assert!(xbox.y && !xbox.x);
+        assert!(positional_face_buttons(0x054c));
+        assert!(positional_face_buttons(0x057e));
+        assert!(!positional_face_buttons(0x045e));
+        let sony = build_gamepad_state(0, &keys, RawAxes::default(), true);
+        assert!(sony.x && !sony.y);
+    }
+
+    #[test]
+    fn button_only_triggers_are_fully_pressed_or_released() {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::BTN_TL2);
+        let state = build_gamepad_state(0, &keys, RawAxes::default(), true);
+        approx(state.lt, 1.0);
+        approx(state.rt, 0.0);
+    }
+
+    #[test]
+    fn gas_brake_pads_without_z_rz_use_rx_ry_for_the_right_stick() {
+        use AbsoluteAxisCode as Axis;
+        let layout = layout_for(&[Axis::ABS_RX, Axis::ABS_RY, Axis::ABS_GAS, Axis::ABS_BRAKE]);
+        assert_eq!((layout.rx, layout.ry), (Axis::ABS_RX, Axis::ABS_RY));
+        assert_eq!(layout.lt, Some(Axis::ABS_BRAKE));
+        assert_eq!(layout.rt, Some(Axis::ABS_GAS));
+    }
+
+    #[test]
+    fn degenerate_analog_triggers_fall_back_to_buttons() {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::BTN_TR2);
+        let raw = RawAxes {
+            lt: Some((0, 0, 0)),
+            rt: Some((0, 0, 0)),
+            ..RawAxes::default()
+        };
+        let state = build_gamepad_state(0, &keys, raw, false);
+        approx(state.lt, 0.0);
+        approx(state.rt, 1.0);
+    }
+
+    #[test]
+    fn raw_evdev_y_axis_reaches_protocol_up_positive() {
+        let keys = AttributeSet::<KeyCode>::new();
+        let raw = RawAxes {
+            ly: (-32768, -32768, 32767),
+            ry: (32767, -32768, 32767),
+            ..RawAxes::default()
+        };
+        let state = build_gamepad_state(0, &keys, raw, false);
+        approx(state.ly, 1.0);
+        approx(state.ry, -1.0);
+
+        let packet = crate::protocol::encode_gamepad_packet(0, 0.0, &[state]);
+        let ly = i16::from_le_bytes([packet[20], packet[21]]);
+        let ry = i16::from_le_bytes([packet[24], packet[25]]);
+        assert_eq!(
+            ly, 32767,
+            "raw evdev up (ABS_Y min) must serialize as +32767"
+        );
+        assert_eq!(
+            ry, -32767,
+            "raw evdev down (ABS_RY max) must serialize as -32767"
         );
     }
 }

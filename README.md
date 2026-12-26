@@ -1,160 +1,133 @@
+<div align="center">
+
+<img src="assets/the-box.svg" width="96" alt="">
+
 # The Box
 
-[![CI](https://github.com/soyangelromero/the-box/actions/workflows/ci.yml/badge.svg)](https://github.com/soyangelromero/the-box/actions/workflows/ci.yml)
-[![Windows 10 and 11 x64](docs/assets/windows.svg)](#install)
-[![MIT license](docs/assets/license.svg)](LICENSE)
+**Xbox Cloud Gaming and Remote Play for Linux, with 30 FPS games shown at 60.**
 
-**Play from the cloud or your own Xbox in one Windows app.**
-Compare streaming regions, tune video quality and check live network stats without leaving the game window.
+A native app written in Rust with GTK4 and GStreamer. No browser inside.
 
-[Download for Windows](https://github.com/soyangelromero/the-box/releases) · [Quick start](#quick-start) · [Shortcuts](#shortcuts) · [Settings](docs/CONFIGURATION.md)
+[Extra smoothness](#30-fps-in-60-on-your-screen) · [Install](#install) · [Shortcuts](#shortcuts) · [Contributing](CONTRIBUTING.md)
 
-![The Box overlay switching between General, Network and Remote Play alongside a sample statistics HUD](docs/assets/demo.gif)
+![Home with Grand Theft Auto VI selected](docs/assets/home.jpg)
 
-*Earlier mockup with sample readings. The current panel adapts to the active engine.*
-[View the still image](docs/assets/panel.png)
+</div>
+
+## 30 FPS in, 60 on your screen
+
+Many console games run at 30 FPS, or wander between 30 and 60. The Box follows what moved between two pictures and draws the missing one on your graphics card, so the game reaches your screen at a steady 60. It works with cloud games and with your own console, and there is nothing to set up.
+
+![A crash in Grand Theft Auto V in slow motion, at 30 FPS on the left and with extra smoothness on the right](docs/assets/smoothness.gif)
+
+*In slow motion. Left: the 30 FPS that arrive. Right: what The Box shows.*
+
+### Grand Theft Auto VI
+
+GTA VI is the game this was tuned with. Over Remote Play, on a small PC with an Intel Core i3-N300 and its integrated graphics, the app's own log shows:
+
+| | Pictures per second |
+| --- | --- |
+| New pictures from the game | 25 to 29 |
+| Pictures on the screen | **60** |
+| Time to draw each missing one | about 8 ms |
+
+Fast turns of the camera, headlights at night and the text boxes of the game each have their own handling, because those are the places where drawn pictures tend to flicker.
+
+### Good to know
+
+- Turn it on or off with `F10` while you play, or in **Settings → Picture → Extra smoothness**. It is on by default
+- It adds between 20 and 45 ms of delay, as a picture has to wait for the one drawn before it. In a competitive game you may prefer it off
+- Games already at 60, still pictures and changes of scene go through untouched
+- Something very fast, such as two cars crossing close to you, can look slightly off for one picture
+- Other programs that load the graphics card or the processor leave less room for it. If it cannot keep up, it rests for a few seconds and the game goes on as it came
+- It needs OpenGL ES 3.1 and video decoded by the graphics card. It has been tested on Intel graphics; on AMD it should work but nobody has confirmed it yet
+
+![Statistics during a game, with the FPS going from 30 to 60](docs/assets/stats.jpg)
+
+## What else it does
+
+- **Cloud and consoles in one place.** Your Game Pass and owned games, and the consoles of your account, including turning them on
+- **Made for the controller.** Every screen can be used from the sofa, with vibration in games
+- **Light on the PC.** Video is decoded by the graphics card and stays there until it reaches the screen
+- **Voice chat** with echo and noise removal, and a fix for Bluetooth headphones that sound dull in call mode
+- **Keyboard for the game's text boxes**, so you can type or dictate instead of picking letters one by one
+- **Regions measured for real**, to choose the closest one for cloud games
+- **English, Spanish and Brazilian Portuguese**
+
+| Library | Settings |
+| --- | --- |
+| ![Library with the covers of the games](docs/assets/library.jpg) | ![Picture settings, with extra smoothness on](docs/assets/settings.jpg) |
 
 ## Install
 
-You'll need **Windows 10 or 11 (x64)** and the
-[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+You need a 64-bit Linux with Wayland, GTK 4.16 or newer and GStreamer 1.24 or newer. It is developed on [Omarchy](https://omarchy.org) (Arch Linux).
 
-1. Open [Releases](https://github.com/soyangelromero/the-box/releases) and expand **Assets** on the latest release.
-2. Download `the-box.exe`. You can run it directly without installing Rust.
-3. Open the app and sign in to Xbox with your Microsoft account.
+1. Install what it uses to play and to build:
 
-<details>
-<summary>Verify the download with PowerShell</summary>
+   ```bash
+   sudo pacman -S --needed base-devel git rust gtk4 libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav
+   ```
 
-Download `the-box.exe.sha256` from the same release. In the folder containing both files, run
+   Leave `rust` out if you already use rustup. Intel graphics also need `intel-media-driver`, and AMD ones `mesa`.
 
-```powershell
-$expected = (Get-Content .\the-box.exe.sha256 -Raw).Split(' ')[0]
-(Get-FileHash .\the-box.exe -Algorithm SHA256).Hash -eq $expected
-```
+2. Build it and install it for your user:
 
-A matching file returns `True`. If it returns `False`, download both files again before running the app.
+   ```bash
+   git clone https://github.com/soyangelromero/the-box.git
+   cd the-box
+   bash build.sh
+   tar -xzf ../the-box-linux-x86_64.tar.gz -C /tmp
+   sh /tmp/the-box/install.sh
+   ```
 
-</details>
+3. Open **The Box** from the menu and sign in with your Microsoft account.
 
-## Quick start
+The installer ends by checking decoding, sound and controllers. Run `the-box --check` to see it again.
 
-### Play a cloud game
-
-Open a game you have access to on the default `play.xbox.com` portal.
-Start with automatic bitrate and let the portal choose a streaming region.
-Press **Ctrl + Shift + S** during play to see the incoming video frame rate, bitrate,
-round-trip time (RTT), packets lost and resolution.
-
-### Connect to your Xbox
-
-1. Enable remote features on your console and sign in to the app with a linked account.
-2. Press **Ctrl + Shift + R** to open **Remote Play**.
-3. Use the top button to find your consoles, then select the one you want to play on.
-
-Remote Play has independent resolution, IPv6, bitrate and codec preferences. Changing them leaves your cloud video settings alone.
-
-### Compare regions
-
-Press **F9** and open **Network** (labeled **Red** in Spanish). Choose **Measure latency** to compare 19 Azure regions.
-The numbers measure TCP connection time from your PC. Use the HUD to check RTT during a real stream.
-
-With The Box, use **Pick fastest** or select a region and choose **Save changes** to apply it.
-With Better xCloud, use its own region selector. The Box keeps the latency table available for comparison.
-
-## What you can adjust
-
-The **F9** panel has six tabs. **Video** is shown only when The Box manages streaming; while Better xCloud is active, the panel hides it and skips it in keyboard and controller navigation.
-
-| Panel tab | Controls |
-| --- | --- |
-| General | Choose The Box language, switch portals, set the portal language and start in fullscreen. Check, update or open Better xCloud settings. |
-| Video | Cloud resolution, codec profile, maximum bitrate and IPv6 preference. Hidden while Better xCloud manages streaming. |
-| Network | Portal country override and custom override IP, preferred Azure region, latency test, fastest-region picker, 19-region latency table and discovered regions. Native region controls are hidden while Better xCloud is active. |
-| Controller | XInput bridge vibration, native mouse and keyboard mode, and the controller guide with detected controllers. |
-| Remote Play | Find and connect to your consoles. When The Box manages streaming, configure a separate resolution, IPv6, codec and bitrate for Remote Play. |
-| Performance | Process priority, prevent sleep, telemetry blocking, low-latency GPU flags, HUD, decoder diagnostics, memory usage and controls, and connection history. |
-
-**App language.** The panel, Windows tray menu and startup splash use your Windows display language by default and fall back to English for unsupported languages. In **F9 → General → The Box language**, choose Automatic (Windows), Spanish (`es`), English (`en`) or Brazilian Portuguese (`pt-BR`). The Xbox portal and game language have independent settings. The six tabs, row descriptions and key hints are translated into the app language.
-
-**Controllers.** The Box reads up to four XInput controllers and supports dual rumble.
-Switching away from the window releases input and stops vibration.
-
-**Portal choice.** The default portal uses The Box's own streaming controls.
-Classic mode loads `www.xbox.com/play` with [Better xCloud](https://github.com/redphx/better-xcloud)
-by redphx. The app downloads and caches this separately licensed userscript at runtime.
-While it runs, **F9 → General → Better xCloud settings** opens its settings. The Box leaves its saved preferences untouched, hides the **Video** tab and removes the native region controls from **Network** and **Remote Play** navigation.
-If the script is unavailable, the native controls return.
-
-**Region settings.** The default country override is `us`. Choose `off` to use your normal location.
-The override changes selected request headers. It does not hide your IP or route traffic through a VPN.
-Check the applicable service terms and use only content you are entitled to access.
+To play from the cloud you need a [subscription or a game that allows it](https://www.xbox.com/play). For Remote Play, turn on the remote features in the settings of the console.
 
 ## Shortcuts
 
-| Keys | Action |
+| Keys | What they do |
 | --- | --- |
-| `F9` or `Ctrl + Shift + X` | Toggle the control panel |
-| `Ctrl + Shift + R` | Open the Remote Play tab |
-| `Ctrl + Shift + S` | Toggle the statistics HUD |
-| `F11` | Toggle borderless fullscreen |
-| `Esc` | Close the panel |
-| `↑` / `↓` | Move between rows; `↑` from the first row returns to the tab bar, and `↓` from a tab enters its rows |
-| `←` / `→` | Change the focused row value, or switch tabs when a tab is focused |
-| `Home` / `End` | Jump to the first or last row, or first or last tab when a tab is focused |
-| `Enter` | Activate the focused row, action button or tab |
+| `F10` | Extra smoothness on or off |
+| `Ctrl + Shift + S` | Statistics: ping, delay, FPS, bitrate, losses and more |
+| `Ctrl + Shift + M` | Microphone on or off (it can be changed) |
+| `F9` | Settings |
+| `F11` | Fullscreen |
+| `Ctrl + F` | Search the library |
+| `Page Up` / `Page Down` | Previous or next page of the library |
+| `Esc` | Go back. During a game, twice to leave |
 
-While the panel is open it captures keyboard and controller navigation and releases both when it closes. `Reset` and `Save changes` are part of the same row navigation. Text fields keep their normal cursor keys.
+With a controller: `A` selects, `B` goes back, `LB` and `RB` change section, `Y` searches, `X` reloads, `LT` and `RT` turn the page, **Menu** opens the settings and **View** the full screen. During a game, hold **View** and **Menu** for a second to reach the bar at the top. With the mouse, touch the top edge.
 
-The system tray menu can restore a hidden window, open the panel, switch portals,
-reload the page, trim memory or [update The Box](docs/CONFIGURATION.md#the-box-updates).
-The launcher hides during play. Open **F9** and use **LB/RB** to change tabs (the **Video** tab is skipped while Better xCloud is active),
-the **D-pad** to move between rows or adjust a value, **A** to select or activate and **B** to close.
+## Your data
 
-## Settings and privacy
+Everything stays on your computer, and signing out deletes the session and what you played last.
 
-The Box stores its data under `%LOCALAPPDATA%\the-box\`.
-
-| Location | Contents |
+| Where | What |
 | --- | --- |
-| `config.json` | Saved preferences. See [all settings and defaults](docs/CONFIGURATION.md). |
-| `webview2\` | Your persistent Xbox sign-in, cookies and site storage. **Keep this folder private.** |
-| `scripts\` | Cached Better xCloud script and update metadata. |
+| `~/.local/share/the-box/config.json` | Settings |
+| `~/.local/share/the-box/native-tokens.json` | Your session, readable only by your user. **Never share it** |
+| `~/.cache/the-box/` | Covers and logs. `smooth.log` tells what extra smoothness did in the last game |
 
-The screenshot API saves images in the **The Box** folder under Windows Pictures.
-Review images and logs for account or console details before sharing them.
+## If something goes wrong
 
-## Troubleshooting
-
-| Symptom | Try this |
+| What you see | What to try |
 | --- | --- |
-| The window is hidden | Open the panel from the tray menu to bring the window back. |
-| The portal won't load | Check the WebView2 Runtime and your connection, then reload from the tray. |
-| No consoles appear | Check the signed-in account, console connectivity and remote features. Run discovery again. |
-| The HUD shows dashes | Start a stream and wait for WebRTC to report samples. |
-| The stream loses its connection | The Box can request a limited number of ICE restarts. Recovery depends on the portal completing WebRTC renegotiation. Open **F9 → Performance** to review the session's in-memory history of RTT, jitter and packet loss percentage. |
-| Settings reset on launch | Close the app and check `config.json` for invalid JSON or unsupported values. |
+| The game does not go up to 60 | Turn on the statistics: FPS should show two numbers, such as `30 → 60`. Then look at `~/.cache/the-box/smooth.log` |
+| Something flickers | Press `F10`. If it still flickers, it comes from the game or the video. If it stops, [tell us](https://github.com/soyangelromero/the-box/issues) which game and where |
+| No picture, or it stutters | Run `the-box --check` and look at `Decoder`. It should start with `va` |
+| No consoles | Check that it is the same account and that remote features are on |
+| Headphones sound worse with the microphone on | Bluetooth switches them to call mode. Choose another microphone in **Settings → Voice** |
 
-Still stuck? [Search or report an issue](https://github.com/soyangelromero/the-box/issues).
-For a vulnerability, follow the [private reporting instructions](SECURITY.md).
+## The earlier Windows version
 
-## Build from source
+Until 0.1.4 The Box was a Windows app. It is no longer developed, but [its downloads](https://github.com/soyangelromero/the-box/releases/tag/v0.1.4) and its code, under the [`v0.1.4`](https://github.com/soyangelromero/the-box/tree/v0.1.4) tag, are still there.
 
-Install the [Windows development tools](CONTRIBUTING.md#development-setup), then run
+## Credits
 
-```powershell
-git clone https://github.com/soyangelromero/the-box.git
-cd the-box
-cargo run
-```
+Text uses [Selawik](https://github.com/microsoft/Selawik) (SIL Open Font License) and the icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). The Grand Theft Auto V clip comes from the [Xiph.org test media](https://media.xiph.org/video/derf/).
 
-For a release build, run `cargo build --release --locked`. The executable is written to `target\release\the-box.exe`.
-
-## Project
-
-- [Architecture](docs/ARCHITECTURE.md) covers the Rust host, WebView2 scripts and controller transport.
-- [Contributing](CONTRIBUTING.md) lists the development setup and checks for pull requests.
-- [Changelog](CHANGELOG.md) tracks releases and upcoming changes.
-- [MIT license](LICENSE) © 2026 The Box contributors.
-
-The Box is an unofficial community project. Microsoft and Xbox do not sponsor, endorse or support it.
+[MIT license](LICENSE) © 2026 The Box contributors. This is an unofficial project: Microsoft, Xbox and Rockstar Games do not sponsor or support it, and the games shown belong to their owners.

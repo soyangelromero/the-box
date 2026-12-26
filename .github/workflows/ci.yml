@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -11,55 +11,35 @@ permissions:
 
 jobs:
   build:
-    name: Build and test (Windows)
-    runs-on: windows-latest
+    name: Build and test (Linux)
+    runs-on: ubuntu-latest
+    # GTK 4.16 and GStreamer 1.24 are newer than what Ubuntu has.
+    container: archlinux:latest
 
     steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust gtk4 libnice mesa \
+            gst-plugins-base gst-plugins-good gst-plugins-bad
+
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --features preview -- -D warnings
 
-      - name: Unit tests
-        run: cargo test --locked
+      - name: Tests
+        run: cargo test --locked --features preview
 
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      - name: Build
+        run: bash build.sh "$PWD"
 
-      - name: Check JavaScript syntax
-        shell: pwsh
-        run: |
-          node --check assets/js/i18n.js
-          node --check assets/js/bx_bridge.js
-          node --check assets/js/the_box_core.js
-          node --check assets/js/overlay_ui.js
-
-      - name: Test panel and network behavior
-        run: |
-          npm install --prefix "$env:RUNNER_TEMP/js-tests" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
-          $env:NODE_PATH = "$env:RUNNER_TEMP/js-tests/node_modules"
-          node --test tests/navigation.test.cjs tests/panel.test.cjs tests/network.test.cjs
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Upload binary
+      - name: Upload the package
         uses: actions/upload-artifact@v4
         with:
-          name: the-box-windows-x64
-          path: target/release/the-box.exe
+          name: the-box-linux-x86_64
+          path: the-box-linux-x86_64.tar.gz
           if-no-files-found: error

@@ -9,3 +9,10 @@
 *.yaml text eol=lf
 *.png binary
 *.ico binary
+*.jpg binary
+*.gif binary
+*.ttf binary
+*.frag text eol=lf
+*.vert text eol=lf
+*.glsl text eol=lf
+*.sh text eol=lf

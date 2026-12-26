@@ -10,45 +10,33 @@ permissions:
 
 jobs:
   release:
-    name: Build release (Windows)
-    runs-on: windows-latest
+    name: Build release (Linux)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
 
     steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust gtk4 libnice mesa \
+            gst-plugins-base gst-plugins-good gst-plugins-bad
+
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-
       - name: Verify tag matches Cargo.toml version
-        shell: pwsh
         run: |
-          $manifest = Get-Content -Raw Cargo.toml
-          if ($manifest -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
-            throw "Could not read package version from Cargo.toml"
-          }
-          $version = $Matches[1]
-          $expected = "v$version"
-          if ($env:GITHUB_REF_NAME -ne $expected) {
-            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $expected"
-          }
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ]
 
       - name: Build
-        run: cargo build --release --locked
-
-      - name: Generate SHA-256 checksum
-        shell: pwsh
         run: |
-          $hash = (Get-FileHash target/release/the-box.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  the-box.exe" | Out-File -FilePath target/release/the-box.exe.sha256 -Encoding ascii
+          bash build.sh "$PWD"
+          sha256sum the-box-linux-x86_64.tar.gz > the-box-linux-x86_64.tar.gz.sha256
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/release/the-box.exe
-            target/release/the-box.exe.sha256
+            the-box-linux-x86_64.tar.gz
+            the-box-linux-x86_64.tar.gz.sha256
           generate_release_notes: true

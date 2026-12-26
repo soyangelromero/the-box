@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Which Xbox web portal is loaded in the main webview.
+/// Which Xbox web portal the browser-based versions load. Kept so that both
+/// can share the same file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PortalMode {
@@ -78,7 +79,7 @@ pub enum NativeMkbMode {
     Off,
 }
 
-/// Process priority applied to the app and its webview processes.
+/// Process priority of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessPriority {
@@ -200,88 +201,6 @@ pub fn app_data_dir() -> PathBuf {
         .join("the-box")
 }
 
-/// Moves the pre-rename application data directory to [`app_data_dir`] once.
-///
-/// The move preserves the configuration, the WebView2 login session and the
-/// cached Better xCloud script. If the old directory is missing or the new one
-/// already exists without a pending migration, this is a no-op. Failure (for
-/// example, because an older build still holds the WebView2 profile open) is
-/// ignored: the app then starts with a fresh profile instead of refusing to
-/// launch, and retries the remaining entries on the next startup.
-pub fn migrate_legacy_data_dir() {
-    let Some(local) = dirs::data_local_dir() else {
-        return;
-    };
-    migrate_dir(&local.join("xcloud-rs"), &app_data_dir());
-}
-
-const MIGRATION_MARKER: &str = ".migration_pending";
-const LEGACY_ENTRIES: &[&str] = &["config.json", "scripts", "webview2"];
-
-fn migrate_dir(old: &Path, new: &Path) {
-    let marker = new.join(MIGRATION_MARKER);
-
-    if !old.is_dir() {
-        if marker.is_file() {
-            let _ = std::fs::remove_file(&marker);
-        }
-        return;
-    }
-
-    if !new.exists() {
-        if std::fs::rename(old, new).is_ok() {
-            return;
-        }
-        // The fast rename failed (for example, a legacy build is still
-        // holding files open). Leave a marker so later startups can retry.
-        if std::fs::create_dir_all(new).is_err() {
-            return;
-        }
-        let _ = std::fs::write(&marker, b"");
-        return;
-    }
-
-    if !marker.is_file() {
-        return;
-    }
-
-    // Retry: move only the legacy entries that are missing in the new folder,
-    // never overwriting data that already exists there.
-    let mut pending = false;
-    for name in LEGACY_ENTRIES {
-        let source = old.join(name);
-        let target = new.join(name);
-        if source.exists() && !target.exists() && std::fs::rename(&source, &target).is_err() {
-            // Keep the marker so the next launch can retry the locked entry.
-            pending = true;
-        }
-    }
-
-    // Drop the old directory if it is empty after the move. Clear the marker
-    // once nothing retryable remains so completed attempts are not repeated.
-    let _ = std::fs::remove_dir(old);
-    if !pending {
-        let _ = std::fs::remove_file(&marker);
-    }
-}
-
-/// Folder used by WebView2 for its user data profile.
-pub fn webview_data_dir() -> PathBuf {
-    app_data_dir().join("webview2")
-}
-
-/// Folder where downloaded userscripts are cached.
-pub fn scripts_dir() -> PathBuf {
-    app_data_dir().join("scripts")
-}
-
-/// Folder where screenshots are written.
-pub fn screenshots_dir() -> PathBuf {
-    dirs::picture_dir()
-        .map(|p| p.join("The Box"))
-        .unwrap_or_else(|| app_data_dir().join("screenshots"))
-}
-
 /// Path of the persisted configuration file.
 pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
@@ -294,7 +213,7 @@ impl AppConfig {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| {
-                // Files written by some Windows editors include a UTF-8 BOM,
+                // Files written by some editors include a UTF-8 BOM,
                 // which `serde_json` rejects; strip it instead of silently
                 // resetting every user setting to defaults.
                 let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -353,45 +272,6 @@ impl AppConfig {
             "es-ES".to_string()
         }
     }
-
-    /// Builds the portal URL for the currently selected [`PortalMode`].
-    pub fn target_url(&self) -> String {
-        let locale = self.sanitized_locale();
-        match self.portal_mode {
-            PortalMode::PlayXbox => {
-                format!("https://play.xbox.com/{}", locale.to_ascii_lowercase())
-            }
-            PortalMode::ClassicBetterXcloud => format!("https://www.xbox.com/{locale}/play"),
-        }
-    }
-
-    /// Builds the `/migration/clear` URL that clears Microsoft's migration
-    /// cookie and redirects back to [`Self::target_url`].
-    ///
-    /// Used by the native navigation hook in classic mode: cancelling a
-    /// navigation to `play.xbox.com` and navigating here instead keeps the
-    /// classic portal even when `www.xbox.com` bounces back stronger.
-    pub fn classic_migration_url(&self) -> String {
-        format!(
-            "https://play.xbox.com/migration/clear?returnUrl={}",
-            percent_encode_component(&self.target_url())
-        )
-    }
-}
-
-/// Percent-encodes a URL component value (same set as JavaScript
-/// `encodeURIComponent` for the characters that appear in portal URLs).
-fn percent_encode_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -500,32 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn target_url_follows_portal_mode() {
-        let config = AppConfig::default();
-        assert_eq!(config.target_url(), "https://play.xbox.com/es-es");
-
-        let config = AppConfig {
-            portal_mode: PortalMode::ClassicBetterXcloud,
-            site_locale: "en-US".to_string(),
-            ..AppConfig::default()
-        };
-        assert_eq!(config.target_url(), "https://www.xbox.com/en-US/play");
-    }
-
-    #[test]
-    fn classic_migration_url_clears_and_returns_to_classic_portal() {
-        let config = AppConfig {
-            portal_mode: PortalMode::ClassicBetterXcloud,
-            site_locale: "en-US".to_string(),
-            ..AppConfig::default()
-        };
-        assert_eq!(
-            config.classic_migration_url(),
-            "https://play.xbox.com/migration/clear?returnUrl=https%3A%2F%2Fwww.xbox.com%2Fen-US%2Fplay"
-        );
-    }
-
-    #[test]
     fn sanitized_locale_rejects_bad_values() {
         assert_eq!(AppConfig::default().sanitized_locale(), "es-ES");
 
@@ -594,128 +448,5 @@ mod tests {
         assert_eq!(loaded.bypass_country, BypassCountry::Off);
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrates_legacy_data_directory_once() {
-        let dir = temp_dir();
-        let old = dir.join("xcloud-rs");
-        let new = dir.join("the-box");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("config.json"), "{}").unwrap();
-
-        migrate_dir(&old, &new);
-
-        assert!(new.join("config.json").is_file());
-        assert!(!old.exists());
-
-        // A later run must leave the migrated directory untouched.
-        migrate_dir(&old, &new);
-        assert!(new.join("config.json").is_file());
-        assert!(!old.exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migration_retry_moves_missing_entries_and_clears_marker() {
-        let dir = temp_dir();
-        let old = dir.join("xcloud-rs");
-        let new = dir.join("the-box");
-        std::fs::create_dir_all(old.join("scripts")).unwrap();
-        std::fs::create_dir_all(old.join("webview2")).unwrap();
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(old.join("config.json"), "{\"legacy\":true}").unwrap();
-        std::fs::write(old.join("scripts").join("bx.user.js"), "script").unwrap();
-        std::fs::write(old.join("webview2").join("profile"), "profile").unwrap();
-        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
-
-        migrate_dir(&old, &new);
-
-        assert_eq!(
-            std::fs::read_to_string(new.join("config.json")).unwrap(),
-            "{\"legacy\":true}"
-        );
-        assert!(new.join("scripts").join("bx.user.js").is_file());
-        assert!(new.join("webview2").join("profile").is_file());
-        assert!(!old.exists());
-        assert!(!new.join(MIGRATION_MARKER).exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migration_retry_does_not_overwrite_existing_entries() {
-        let dir = temp_dir();
-        let old = dir.join("xcloud-rs");
-        let new = dir.join("the-box");
-        std::fs::create_dir_all(old.join("scripts")).unwrap();
-        std::fs::create_dir_all(new.join("scripts")).unwrap();
-        std::fs::write(old.join("config.json"), "old-config").unwrap();
-        std::fs::write(old.join("scripts").join("legacy.js"), "legacy").unwrap();
-        std::fs::write(old.join("webview2"), "legacy-profile").unwrap();
-        std::fs::write(new.join("config.json"), "new-config").unwrap();
-        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
-
-        migrate_dir(&old, &new);
-
-        assert_eq!(
-            std::fs::read_to_string(new.join("config.json")).unwrap(),
-            "new-config"
-        );
-        assert!(!new.join("scripts").join("legacy.js").exists());
-        assert_eq!(
-            std::fs::read_to_string(new.join("webview2")).unwrap(),
-            "legacy-profile"
-        );
-        assert!(!new.join(MIGRATION_MARKER).exists());
-        // Entries that could not be moved stay in the legacy folder untouched.
-        assert_eq!(
-            std::fs::read_to_string(old.join("config.json")).unwrap(),
-            "old-config"
-        );
-        assert!(old.join("scripts").join("legacy.js").is_file());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migration_retry_clears_stale_marker_when_old_is_gone() {
-        let dir = temp_dir();
-        let old = dir.join("xcloud-rs");
-        let new = dir.join("the-box");
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join(MIGRATION_MARKER), "").unwrap();
-
-        migrate_dir(&old, &new);
-
-        assert!(!new.join(MIGRATION_MARKER).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn existing_destination_without_marker_is_untouched() {
-        let dir = temp_dir();
-        let old = dir.join("xcloud-rs");
-        let new = dir.join("the-box");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(old.join("config.json"), "legacy").unwrap();
-
-        migrate_dir(&old, &new);
-
-        assert!(!new.join("config.json").exists());
-        assert!(old.join("config.json").is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn path_helpers_are_consistent() {
-        assert_eq!(webview_data_dir(), app_data_dir().join("webview2"));
-        assert_eq!(scripts_dir(), app_data_dir().join("scripts"));
-        assert_eq!(config_file_path(), app_data_dir().join("config.json"));
-        assert!(
-            screenshots_dir().ends_with("The Box") || screenshots_dir().ends_with("screenshots")
-        );
     }
 }

@@ -1,63 +1,57 @@
 # Contributing to The Box
 
-Start with the [source map](docs/ARCHITECTURE.md#source-map) to find the relevant module.
-For vulnerabilities, use the [private reporting process](SECURITY.md).
+For vulnerabilities, use the [private reporting process](SECURITY.md). For large changes, open an issue first so we can agree on the approach.
 
-## Before you start
+## Set up
 
-- Search [existing issues](https://github.com/soyangelromero/the-box/issues) and pull requests first.
-- For large changes, open an issue to discuss the approach before writing code.
-- Keep each pull request focused on one feature or fix.
+Install the packages listed in the [README](README.md#install) and Rust 1.88 or newer.
 
-## Development setup
-
-On Windows 10 or 11 (x64), install the following tools.
-
-- Rust stable (MSVC toolchain, 1.80+)
-- Visual Studio 2022 Build Tools with **Desktop development with C++**
-- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
-- Node.js 20+ for JavaScript checks and tests
-
-```powershell
-cargo run            # debug build with WebView2 DevTools enabled
-cargo build --release --locked
+```bash
+cargo run
 ```
 
 ## Checks
 
-Run these checks from the repository root before opening a pull request.
-[CI](.github/workflows/ci.yml) also builds the release binary on Windows.
+[CI](.github/workflows/ci.yml) runs the same ones.
 
-```powershell
+```bash
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-node --check assets/js/i18n.js
-node --check assets/js/bx_bridge.js
-node --check assets/js/the_box_core.js
-node --check assets/js/overlay_ui.js
-npm install --prefix "$env:TEMP/the-box-js-tests" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
-$env:NODE_PATH = "$env:TEMP/the-box-js-tests/node_modules"
-node --test tests/navigation.test.cjs tests/panel.test.cjs tests/network.test.cjs
+cargo clippy --locked --all-targets --features preview -- -D warnings
+cargo test --locked --features preview
 ```
 
-Please keep the code formatted with `cargo fmt` and do not silence clippy warnings without a comment explaining why.
+## Look at the interface without an account
 
-## Code guidelines
+```bash
+cargo run --features preview -- --preview home --ids games.json
+```
 
-- Native hot paths (gamepad polling, streaming state) must not call `ExecuteScript` or allocate per frame. Use the shared-memory buffer or one-shot messages.
-- Validate the shape of each untrusted portal response before modifying it.
-- Never log, persist or transmit Microsoft tokens outside the WebView2 profile.
-- Optional features must be best-effort and must never bring the stream down.
-- Add unit tests for pure logic (URL validation, configuration parsing, header formatting, region selection).
-- Provide Spanish, English and Brazilian Portuguese translations for user-facing strings. Write code comments and documentation in English.
+Pages: `login`, `device`, `home`, `game`, `library`, `consoles`, `settings`, `settings-picture`, `settings-network`, `settings-voice`, `settings-system`, `connecting`, `error`, `empty`, `start` (a slow sign-in over the saved games) and `play` (with `--video file.mp4`, or `--xbox http://127.0.0.1:port` for a local stand-in of the Xbox service). It never reads the saved session. `games.json` is a list such as `[{"id": "9NBLGGH4R315"}]` with public product ids.
 
-## Commit and pull request messages
+## Measure extra smoothness
 
-- Use the imperative mood, as in `Fix Remote Play wake retry`.
-- Reference the issue when one exists, as in `Fix region cookie (#12)`.
-- Describe the user-visible effect and the verification performed.
+```bash
+cargo run --release --features preview -- --smooth-bench video.y4m [folder]
+```
 
-## Licensing
+It takes a video of 60 FPS, hides every other picture, draws them again and compares them with the real ones. Add `--pace` to measure the time, `--thirds` for games at 20 FPS and `-v` for each step.
 
-By contributing you agree that your changes are licensed under the [MIT license](LICENSE) of this repository.
+## Where things are
+
+| Path | What it does |
+| --- | --- |
+| `src/auth.rs`, `src/xbox_api.rs`, `src/catalog.rs` | Sign-in, Xbox services and the list of games |
+| `src/media.rs`, `src/h264.rs`, `src/voice.rs`, `src/call_sound.rs` | Video, sound and microphone, with GStreamer |
+| `src/smooth/` | Extra smoothness. `cadence.rs` tells new pictures from repeated ones, `gpu.rs` and `shaders/` draw the missing ones, and `timeline.rs` shows each at its moment |
+| `src/gamepad.rs`, `src/protocol.rs` | Controllers and what is sent to the game |
+| `src/ui/` | The interface, with GTK4 |
+
+## Guidelines
+
+- Nothing optional may bring the game down. If it fails, the game goes on without it
+- Never log or send tokens
+- Avoid allocating memory for each picture
+- Text for the user goes in Spanish, English and Brazilian Portuguese. Code and documents go in English
+- Write commit messages in the imperative, as in `Fix Remote Play wake retry`
+
+By contributing you agree that your changes are under the [MIT license](LICENSE).

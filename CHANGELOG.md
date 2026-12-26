@@ -5,21 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
+
+The Box is now a native Linux app, written with GTK4 and GStreamer. It replaces the Windows app, whose last release is 0.1.4.
 
 ### Added
 
-- Added separate Remote Play bitrate and codec overrides, a fastest-region picker, controller navigation, decoder diagnostics, fullscreen startup and a reset action.
-- Added verified GitHub updates through the Windows tray, with optional automatic checks and installation at startup.
-- Added an app language setting under F9 for Spanish (`es`), English (`en`) and Brazilian Portuguese (`pt-BR`). The panel, Windows tray menu and startup splash follow the Windows display language by default, with an English fallback. Xbox portal and game language settings are independent.
-- Added bounded WebRTC reconnection attempts through `restartIce()`. Recovery depends on portal renegotiation.
-- Added in-memory session history for RTT, jitter and packet loss percentage under **F9 → Performance**.
+- Extra smoothness: games below 60 FPS are shown at 60, by drawing the missing pictures on the graphics card. Turn it on or off with `F10`.
+- Cloud gaming and Remote Play without a browser, with video decoded by the graphics card.
+- Home, library and consoles that can be used entirely with a controller.
+- Voice chat with echo and noise removal, and clearer sound for Bluetooth headphones in call mode.
+- A box to type, or dictate, what a game asks for.
+- Statistics with ping, delay, FPS, bitrate and losses.
 
 ### Changed
 
-- Redesigned the **F9** menu as a six-tab PC-style panel (**General**, **Video**, **Network**, **Controller**, **Remote Play** and **Performance**) with localized labels, row descriptions and key hints in Spanish, English and Brazilian Portuguese. **Video** is hidden while Better xCloud is active; keyboard arrows, Home/End, Enter, Escape and controller navigation adapt to visible tabs and rows, including Reset and Save, and input is released when the panel closes.
-- F9 now adapts to the active streaming engine. The Box no longer writes Better xCloud preferences or clamps the native bitrate when switching portals.
-- Region changes wait for Save. The launcher hides during a stream and panel saves avoid reloading an active game.
+- Regions are measured against the Azure endpoint of each one, so the times reflect the real distance.
+
+### Removed
+
+- The Windows app, with WebView2 and Better xCloud. Its code stays under the `v0.1.4` tag.
 
 ## [0.1.4] - 2026-12-14
 

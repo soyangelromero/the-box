@@ -8,46 +8,6 @@ use serde::Serialize;
 
 use crate::config::BypassCountry;
 
-/// A Better xCloud bypass server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct BypassServerInfo {
-    /// Two letter country code.
-    pub code: &'static str,
-    /// Human readable label (Spanish).
-    pub label: &'static str,
-    /// Anycast IP used to override DNS resolution.
-    pub ip: &'static str,
-}
-
-/// Bypass servers exposed to the frontend, mirroring Better xCloud.
-pub const BYPASS_SERVERS: &[BypassServerInfo] = &[
-    BypassServerInfo {
-        code: "us",
-        label: "Estados Unidos",
-        ip: "143.244.47.65",
-    },
-    BypassServerInfo {
-        code: "br",
-        label: "Brasil",
-        ip: "169.150.198.66",
-    },
-    BypassServerInfo {
-        code: "jp",
-        label: "Japón",
-        ip: "138.199.21.239",
-    },
-    BypassServerInfo {
-        code: "kr",
-        label: "Corea del Sur",
-        ip: "121.125.60.151",
-    },
-    BypassServerInfo {
-        code: "pl",
-        label: "Polonia",
-        ip: "45.134.212.66",
-    },
-];
-
 /// Returns the bypass IP associated with `country`, or `None` when no fixed
 /// server applies.
 pub fn bypass_ip_for(country: BypassCountry) -> Option<&'static str> {
@@ -319,14 +279,6 @@ fn handshake(addr: &std::net::SocketAddr, timeout: Duration) -> Option<Duration>
     Some(started.elapsed())
 }
 
-/// JSON payload describing every static catalog exposed to the frontend.
-pub fn catalog_json() -> serde_json::Value {
-    serde_json::json!({
-        "bypass_servers": BYPASS_SERVERS,
-        "azure_regions": AZURE_REGIONS,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,8 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn bypass_servers_match_config_countries() {
-        assert_eq!(BYPASS_SERVERS.len(), 5);
+    fn every_country_has_its_server() {
         assert_eq!(bypass_ip_for(BypassCountry::Us), Some("143.244.47.65"));
         assert_eq!(bypass_ip_for(BypassCountry::Br), Some("169.150.198.66"));
         assert_eq!(bypass_ip_for(BypassCountry::Jp), Some("138.199.21.239"));
@@ -399,14 +350,5 @@ mod tests {
         assert_eq!(ordered, vec![v4, v6_first, v6_second]);
         assert!(ordered[0].is_ipv4());
         assert_eq!(ordered.len(), 3);
-    }
-
-    #[test]
-    fn catalog_json_contains_both_catalogs() {
-        let catalog = catalog_json();
-        assert_eq!(catalog["bypass_servers"].as_array().unwrap().len(), 5);
-        assert_eq!(catalog["azure_regions"].as_array().unwrap().len(), 19);
-        assert_eq!(catalog["azure_regions"][0]["id"], "EastUS");
-        assert_eq!(catalog["bypass_servers"][0]["code"], "us");
     }
 }

@@ -1,38 +1,18 @@
 # Security policy
 
-The supported release series is **0.1.x**.
+Only the latest version gets fixes.
 
 ## Reporting a vulnerability
 
-**[Report a vulnerability privately on GitHub](https://github.com/soyangelromero/the-box/security/advisories/new)**.
-Please keep security problems out of public issues.
+**[Report it privately on GitHub](https://github.com/soyangelromero/the-box/security/advisories/new)**, not in a public issue.
 
-Include the affected version and steps to reproduce the problem. Before attaching logs or screenshots,
-remove tokens, cookies, email addresses, gamertags and console identifiers.
-
-You will receive an acknowledgement as soon as possible. Please allow time for a fix before disclosing the issue publicly.
+Include the version and the steps to reproduce it. Before attaching logs or screenshots, remove tokens, email addresses, gamertags and console identifiers. Please allow time for a fix before making it public.
 
 ## Sensitive data
 
-The Box stores your Microsoft and Xbox session in a dedicated WebView2 profile.
+The Box keeps your Microsoft and Xbox session in `~/.local/share/the-box/native-tokens.json`, readable only by your user. Never attach it to an issue or share it.
 
-```
-%LOCALAPPDATA%\the-box\webview2
-```
+## Outside this project
 
-That directory contains authentication cookies. Never attach it to an issue, commit it, or share it.
-
-## Scope
-
-### Covered by this project
-
-- The Rust host (`src/`)
-- The injected scripts (`assets/js/`)
-- The IPC boundary and URL allow-lists
-- The WebView2 network interception and header injection logic.
-
-### Outside this project
-
-- Vulnerabilities in Microsoft's portals or Xbox services
-- Issues caused by modifying the local WebView2 profile or configuration outside the application
-- Better xCloud itself (report those to [redphx/better-xcloud](https://github.com/redphx/better-xcloud)).
+- Vulnerabilities in the services of Microsoft or Xbox
+- Problems caused by editing the files of the app by hand

@@ -8,10 +8,10 @@ labels: bug
 ## Environment
 
 - The Box version / commit:
-- Windows version:
-- WebView2 Runtime version:
-- Portal mode (`play_xbox` / `classic_better_xcloud`):
-- Bypass country / preferred region:
+- Distribution and desktop:
+- Graphics card:
+- Cloud or Remote Play, and which game:
+- Does it change with extra smoothness off (`F10`)?
 
 ## What happened
 
@@ -29,6 +29,6 @@ What you expected to happen.
 
 ## Logs / screenshots
 
-Paste relevant logs or screenshots **with account names, tokens and cookies removed**.
+Paste the output of `the-box --check`, and relevant logs from `~/.cache/the-box/` or screenshots, **with account names, tokens and cookies removed**.
 
-> Do not attach the `%LOCALAPPDATA%\the-box\webview2` directory; it contains authentication cookies.
+> Do not attach `~/.local/share/the-box/native-tokens.json`; it contains your session.
