@@ -104,7 +104,7 @@ Ahora abre **The Box** desde el menú de aplicaciones e inicia sesión con tu cu
 <details>
 <summary>¿Funcionará en mi Linux? Y cómo compilarla tú mismo</summary>
 
-Necesita un PC de 64 bits, Wayland, GTK 4.16 o posterior, GStreamer 1.24 o posterior y glibc 2.41 o posterior. **Ubuntu 24.04 y Linux Mint 22 son demasiado antiguos.**
+Necesita un PC de 64 bits, Wayland, GTK 4.16 o posterior, GStreamer 1.24 o posterior y glibc 2.39 o posterior. **Ubuntu 24.04 y Linux Mint 22 son demasiado antiguos.**
 
 Cada versión se instala en Arch Linux, Debian 13, Ubuntu 26.04 y Fedora con una comprobación automática de que no le falta nada. Con partidas reales solo se ha probado en [Omarchy](https://omarchy.org), que se basa en Arch, con gráfica Intel. Si algo falla en el tuyo, [avísanos](https://github.com/soyangelromero/the-box/issues).
 

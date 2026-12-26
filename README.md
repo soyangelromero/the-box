@@ -104,7 +104,7 @@ Now open **The Box** from your apps menu and sign in with your Microsoft account
 <details>
 <summary>Will it work on my Linux? And building it yourself</summary>
 
-It needs a 64-bit PC, Wayland, GTK 4.16 or newer, GStreamer 1.24 or newer and glibc 2.41 or newer. **Ubuntu 24.04 and Linux Mint 22 are too old for it.**
+It needs a 64-bit PC, Wayland, GTK 4.16 or newer, GStreamer 1.24 or newer and glibc 2.39 or newer. **Ubuntu 24.04 and Linux Mint 22 are too old for it.**
 
 Every version is installed on Arch Linux, Debian 13, Ubuntu 26.04 and Fedora with an automatic check that nothing it needs is missing. Real games have only been played on [Omarchy](https://omarchy.org), which is based on Arch, with Intel graphics. If something fails on yours, [tell us](https://github.com/soyangelromero/the-box/issues).
 
