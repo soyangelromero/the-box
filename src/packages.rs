@@ -52,7 +52,8 @@ impl Manager {
             (Self::Dnf, "gst-plugins-good") => "gstreamer1-plugins-good",
             (Self::Dnf, "gst-plugins-bad" | "gst-plugin-va") => "gstreamer1-plugins-bad-free",
             (Self::Dnf, "gst-plugin-pipewire") => "pipewire-gstreamer",
-            (Self::Dnf, "gst-libav") => "gstreamer1-plugin-libav",
+            // The libavcodec of Fedora has no H.264; the one of RPM Fusion does.
+            (Self::Dnf, "gst-libav") => "gstreamer1-plugin-libav libavcodec-freeworld",
             _ => arch_name,
         }
     }
@@ -94,7 +95,7 @@ mod tests {
         );
         assert_eq!(
             command_for(Some(Manager::Dnf), &missing),
-            "sudo dnf install gstreamer1-plugins-bad-free gstreamer1-plugin-libav"
+            "sudo dnf install gstreamer1-plugins-bad-free gstreamer1-plugin-libav libavcodec-freeworld"
         );
         assert_eq!(command_for(None, &["libnice"]), "libnice");
     }

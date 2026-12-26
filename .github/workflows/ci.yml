@@ -88,8 +88,8 @@ jobs:
               dnf install -y
               https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
               && dnf install -y gtk4 libnice-gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
-              gstreamer1-plugins-bad-free gstreamer1-plugins-bad-freeworld gstreamer1-plugin-libav
-              pipewire-gstreamer mesa-libgbm mesa-libEGL
+              gstreamer1-plugins-bad-free gstreamer1-plugin-libav libavcodec-freeworld
+              pipewire-gstreamer mesa-va-drivers-freeworld
 
     steps:
       - name: Install what the README says
