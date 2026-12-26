@@ -126,7 +126,7 @@ impl Cadence {
     /// Pictures per second the game draws, once known.
     pub fn rate(&self) -> Option<f64> {
         let total: Duration = self.gaps.iter().sum();
-        (self.gaps.len() == WINDOW).then(|| WINDOW as f64 / total.as_secs_f64())
+        (self.gaps.len() == WINDOW).then_some(WINDOW as f64 / total.as_secs_f64())
     }
 }
 
