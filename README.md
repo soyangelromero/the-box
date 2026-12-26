@@ -68,12 +68,27 @@ It also takes care of what usually flickers with frame generation: fast turns, c
 
 ## Install
 
-The Box is made on [Omarchy](https://omarchy.org) and works on **Arch Linux** and systems based on it. Open a terminal and paste these two steps.
+The Box works on **Arch Linux**, **Debian 13**, **Ubuntu 26.04** and **Fedora**, and on systems based on them. Open a terminal and follow these two steps.
 
 **1. Install what it needs**
 
+Arch Linux, Omarchy, CachyOS, EndeavourOS, Manjaro:
+
 ```bash
 sudo pacman -S --needed gtk4 libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav
+```
+
+Debian 13, Ubuntu 26.04:
+
+```bash
+sudo apt install curl libgtk-4-1 gstreamer1.0-nice gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio va-driver-all
+```
+
+Fedora (the first line adds [RPM Fusion](https://rpmfusion.org), which has the video decoder):
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install gtk4 libnice-gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav libavcodec-freeworld pipewire-gstreamer mesa-va-drivers-freeworld
 ```
 
 **2. Download and install The Box**
@@ -87,9 +102,11 @@ sh the-box/install.sh
 Now open **The Box** from your apps menu and sign in with your Microsoft account. To update, repeat step 2.
 
 <details>
-<summary>Other Linux distributions, and building it yourself</summary>
+<summary>Will it work on my Linux? And building it yourself</summary>
 
-It needs a 64-bit PC, Wayland, GTK 4.16 or newer and GStreamer 1.24 or newer. The download is built on Arch Linux, so on other distributions it is safer to build it. It has only been tested on Arch.
+It needs a 64-bit PC, Wayland, GTK 4.16 or newer, GStreamer 1.24 or newer and glibc 2.41 or newer. **Ubuntu 24.04 and Linux Mint 22 are too old for it.**
+
+Every version is installed on Arch Linux, Debian 13, Ubuntu 26.04 and Fedora with an automatic check that nothing it needs is missing. Real games have only been played on [Omarchy](https://omarchy.org), which is based on Arch, with Intel graphics. If something fails on yours, [tell us](https://github.com/soyangelromero/the-box/issues).
 
 With Rust, a C compiler and the development packages of GTK 4 and GStreamer installed:
 

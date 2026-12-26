@@ -68,12 +68,27 @@ También cuida lo que suele parpadear con la generación de fotogramas: los giro
 
 ## Instalar
 
-The Box se hace en [Omarchy](https://omarchy.org) y funciona en **Arch Linux** y los sistemas basados en él. Abre una terminal y pega estos dos pasos.
+The Box funciona en **Arch Linux**, **Debian 13**, **Ubuntu 26.04** y **Fedora**, y en los sistemas basados en ellos. Abre una terminal y sigue estos dos pasos.
 
 **1. Instala lo que necesita**
 
+Arch Linux, Omarchy, CachyOS, EndeavourOS, Manjaro:
+
 ```bash
 sudo pacman -S --needed gtk4 libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav
+```
+
+Debian 13, Ubuntu 26.04:
+
+```bash
+sudo apt install curl libgtk-4-1 gstreamer1.0-nice gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio va-driver-all
+```
+
+Fedora (la primera línea añade [RPM Fusion](https://rpmfusion.org), que tiene el decodificador de vídeo):
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install gtk4 libnice-gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav libavcodec-freeworld pipewire-gstreamer mesa-va-drivers-freeworld
 ```
 
 **2. Descarga e instala The Box**
@@ -87,9 +102,11 @@ sh the-box/install.sh
 Ahora abre **The Box** desde el menú de aplicaciones e inicia sesión con tu cuenta de Microsoft. Para actualizarla, repite el paso 2.
 
 <details>
-<summary>Otras distribuciones de Linux, y compilarla tú mismo</summary>
+<summary>¿Funcionará en mi Linux? Y cómo compilarla tú mismo</summary>
 
-Necesita un PC de 64 bits, Wayland, GTK 4.16 o posterior y GStreamer 1.24 o posterior. La descarga se compila en Arch Linux, así que en otras distribuciones es más seguro compilarla. Solo se ha probado en Arch.
+Necesita un PC de 64 bits, Wayland, GTK 4.16 o posterior, GStreamer 1.24 o posterior y glibc 2.41 o posterior. **Ubuntu 24.04 y Linux Mint 22 son demasiado antiguos.**
+
+Cada versión se instala en Arch Linux, Debian 13, Ubuntu 26.04 y Fedora con una comprobación automática de que no le falta nada. Con partidas reales solo se ha probado en [Omarchy](https://omarchy.org), que se basa en Arch, con gráfica Intel. Si algo falla en el tuyo, [avísanos](https://github.com/soyangelromero/the-box/issues).
 
 Con Rust, un compilador de C y los paquetes de desarrollo de GTK 4 y GStreamer instalados:
 

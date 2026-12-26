@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-26
+
+**The Box now also installs on Debian 13, Ubuntu 26.04 and Fedora.**
+
+### How to install
+
+Follow the two steps for your system, in [English](https://github.com/soyangelromero/the-box#install) or [Spanish](https://github.com/soyangelromero/the-box/blob/main/README.es.md#instalar). If you already have The Box on Arch Linux, repeat step 2 to update.
+
+### Added
+
+- The download runs on Arch Linux, Debian 13, Ubuntu 26.04, Fedora and systems based on them. Each version is installed and checked on the four before it is published. Real games have only been played on Arch so far.
+- When a component is missing, the app gives the command for your distribution.
+
 ## [0.3.0] - 2026-12-25
 
 **Play Xbox Cloud Gaming and Remote Play on Linux, with 30 FPS games shown at 60.**
