@@ -2680,8 +2680,8 @@ impl AppState {
             "Faltam componentes de vídeo. Instale com",
         );
         let text = format!(
-            "{prefix}: sudo pacman -S --needed {}",
-            diagnostics.missing_packages.join(" ")
+            "{prefix}: {}",
+            crate::packages::install_command(&diagnostics.missing_packages)
         );
         self.missing_banner.set_text(&text);
         self.missing_banner.set_visible(true);

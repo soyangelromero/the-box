@@ -1146,7 +1146,7 @@ impl SettingsInner {
         let missing = if diagnostics.missing_packages.is_empty() {
             tr("ninguno", "none", "nenhum").to_string()
         } else {
-            diagnostics.missing_packages.join(" ")
+            crate::packages::install_command(&diagnostics.missing_packages)
         };
         let va_api = if diagnostics.vapostproc {
             "vapostproc"

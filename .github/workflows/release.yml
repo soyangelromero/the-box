@@ -9,17 +9,15 @@ permissions:
   contents: write
 
 jobs:
+  package:
+    uses: ./.github/workflows/ci.yml
+
   release:
-    name: Build release (Linux)
+    name: Publish
+    needs: package
     runs-on: ubuntu-latest
-    container: archlinux:latest
 
     steps:
-      - name: Install dependencies
-        run: |
-          pacman -Syu --noconfirm --needed base-devel git rust gtk4 libnice mesa \
-            gst-plugins-base gst-plugins-good gst-plugins-bad
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -28,13 +26,14 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$GITHUB_REF_NAME" = "v$version" ]
 
-      - name: Build
-        run: |
-          bash build.sh "$PWD"
-          sha256sum the-box-linux-x86_64.tar.gz > the-box-linux-x86_64.tar.gz.sha256
+      - name: Download the package
+        uses: actions/download-artifact@v4
+        with:
+          name: the-box-linux-x86_64
 
-      - name: Take the notes from the changelog
+      - name: Checksum and notes
         run: |
+          sha256sum the-box-linux-x86_64.tar.gz > the-box-linux-x86_64.tar.gz.sha256
           version=${GITHUB_REF_NAME#v}
           awk -v v="## [$version]" 'index($0, "## [") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
           cat notes.md

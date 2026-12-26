@@ -17,6 +17,7 @@ mod gamepad;
 mod h264;
 mod media;
 mod metrics;
+mod packages;
 mod protocol;
 mod recents;
 mod smooth;
@@ -35,7 +36,8 @@ fn print_help() {
          \n\
          100% native Rust Xbox Cloud Gaming & Remote Play client (zero Chrome).\n\
          Shortcuts: F9 / Ctrl+Shift+X (settings), Ctrl+F (search), F11 (fullscreen), Ctrl+Shift+S (HUD), Ctrl+Shift+M (microphone, can be changed), Esc (close; press twice to disconnect)\n\
-         Runtime packages (Arch/Omarchy): sudo pacman -S --needed libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav"
+         Runtime packages: {}",
+        packages::install_command(&packages::ALL)
     );
 }
 
@@ -168,8 +170,8 @@ fn run_check() {
 
     if !plugins.missing_packages.is_empty() {
         println!(
-            "Missing GStreamer runtime plugins: sudo pacman -S --needed {}",
-            plugins.missing_packages.join(" ")
+            "Missing GStreamer runtime plugins: {}",
+            packages::install_command(&plugins.missing_packages)
         );
     }
     if !matches!(
@@ -177,7 +179,8 @@ fn run_check() {
         Some("vah264dec" | "vaapih264dec")
     ) {
         println!(
-            "Tip:       Hardware VA-API decoder (vah264dec) not found. For lower CPU & better video quality: sudo pacman -S --needed gst-plugin-va"
+            "Tip:       Hardware VA-API decoder (vah264dec) not found. For lower CPU & better video quality: {}",
+            packages::install_command(&["gst-plugin-va"])
         );
     }
 }

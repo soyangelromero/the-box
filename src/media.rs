@@ -36,6 +36,7 @@ use crate::gamepad::{AppMenuCombo, GamepadManager};
 use crate::h264;
 use crate::i18n::tr;
 use crate::metrics::StreamMetrics;
+use crate::packages::{self, install_command};
 use crate::protocol::{self, ServerInputEvent};
 use crate::stop::StopFlag;
 use crate::types::{
@@ -49,7 +50,6 @@ use crate::xbox_api::{
 };
 
 const STUN_SERVER_URI: &str = "stun://worldaz.relay.teams.microsoft.com:3478";
-const PACMAN_INSTALL_HINT: &str = "sudo pacman -S --needed libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav";
 const VIDEO_DECODER_FACTORIES: [&str; 4] =
     ["vah264dec", "vaapih264dec", "avdec_h264", "openh264dec"];
 /// Often enough to compare with what the player was doing.
@@ -616,7 +616,7 @@ pub fn check_runtime_plugins() -> PluginDiagnostics {
     diagnostics
 }
 
-/// Arch packages that provide whatever `diagnostics` reports as missing.
+/// Packages, by their Arch name, that provide whatever `diagnostics` reports as missing.
 fn missing_packages(d: &PluginDiagnostics) -> Vec<&'static str> {
     let checks: [(bool, &[&'static str]); 6] = [
         (!d.ice_ok, &["libnice"]),
@@ -2207,7 +2207,8 @@ impl StreamController {
     ) -> Result<StreamController, String> {
         if let Err(err) = gst::init() {
             return Err(format!(
-                "Failed to initialize GStreamer: {err}. Install required plugins with: {PACMAN_INSTALL_HINT}"
+                "Failed to initialize GStreamer: {err}. Install required plugins with: {}",
+                install_command(&packages::ALL)
             ));
         }
 
@@ -2248,16 +2249,23 @@ impl StreamController {
         }
         if !missing.is_empty() {
             return Err(format!(
-                "Missing required GStreamer plugin(s): {}. Install on Arch Linux with: {PACMAN_INSTALL_HINT}",
-                missing.join(", ")
+                "Missing required GStreamer plugin(s): {}. Install with: {}",
+                missing.join(", "),
+                install_command(&packages::ALL)
             ));
         }
 
         let decoder_factory = diagnostics.video_decoder.ok_or_else(|| {
-            format!("Missing H.264 video decoder. Install on Linux with: {PACMAN_INSTALL_HINT}")
+            format!(
+                "Missing H.264 video decoder. Install with: {}",
+                install_command(&packages::ALL)
+            )
         })?;
         let audio_sink_factory = diagnostics.audio_sink.ok_or_else(|| {
-            format!("Missing audio sink plugin. Install on Linux with: {PACMAN_INSTALL_HINT}")
+            format!(
+                "Missing audio sink plugin. Install with: {}",
+                install_command(&packages::ALL)
+            )
         })?;
 
         let decoder_factory = if VAAPI_RUNTIME_FAILED.load(Ordering::Acquire) {

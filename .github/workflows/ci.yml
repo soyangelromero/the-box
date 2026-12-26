@@ -5,25 +5,37 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build and test (Linux)
+    name: Build and test
     runs-on: ubuntu-latest
-    # GTK 4.16 and GStreamer 1.24 are newer than what Ubuntu has.
-    container: archlinux:latest
+    # The oldest system it has to run on: built there, it runs on the newer ones.
+    container: debian:13
 
     steps:
       - name: Install dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust gtk4 libnice mesa \
-            gst-plugins-base gst-plugins-good gst-plugins-bad
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config \
+            libgtk-4-dev libgbm-dev libegl-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --check
@@ -35,7 +47,7 @@ jobs:
         run: cargo test --locked --features preview
 
       - name: Build
-        run: bash build.sh "$PWD"
+        run: CARGO_TARGET_DIR="$PWD/target" bash build.sh "$PWD"
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
@@ -43,3 +55,54 @@ jobs:
           name: the-box-linux-x86_64
           path: the-box-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  run:
+    name: Runs on ${{ matrix.name }}
+    needs: build
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Arch Linux
+            image: archlinux:latest
+            install: >-
+              pacman -Syu --noconfirm --needed gtk4 libnice gst-plugins-base gst-plugins-good
+              gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav
+          - name: Debian 13
+            image: debian:13
+            install: >-
+              apt-get update && apt-get install -y libgtk-4-1 gstreamer1.0-nice
+              gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+              gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio va-driver-all
+          - name: Ubuntu 26.04
+            image: ubuntu:26.04
+            install: >-
+              apt-get update && apt-get install -y libgtk-4-1 gstreamer1.0-nice
+              gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+              gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio va-driver-all
+          - name: Fedora
+            image: fedora:latest
+            install: >-
+              dnf install -y
+              https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+              && dnf install -y gtk4 libnice-gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
+              gstreamer1-plugins-bad-free gstreamer1-plugins-bad-freeworld gstreamer1-plugin-libav
+              pipewire-gstreamer mesa-libgbm mesa-libEGL
+
+    steps:
+      - name: Install what the README says
+        run: ${{ matrix.install }}
+
+      - name: Download the package
+        uses: actions/download-artifact@v4
+        with:
+          name: the-box-linux-x86_64
+
+      - name: Install and check
+        run: |
+          tar xzf the-box-linux-x86_64.tar.gz
+          sh the-box/install.sh | tee check.txt
+          grep -q "^WebRTC: *OK" check.txt
+          ! grep -E "MISSING|Missing" check.txt
