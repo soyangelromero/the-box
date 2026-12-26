@@ -33,10 +33,17 @@ jobs:
           bash build.sh "$PWD"
           sha256sum the-box-linux-x86_64.tar.gz > the-box-linux-x86_64.tar.gz.sha256
 
+      - name: Take the notes from the changelog
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="## [$version]" 'index($0, "## [") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
+          cat notes.md
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             the-box-linux-x86_64.tar.gz
             the-box-linux-x86_64.tar.gz.sha256
-          generate_release_notes: true
+          name: The Box ${{ github.ref_name }}
+          body_path: notes.md

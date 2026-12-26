@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.3.0] - 2026-12-25
 
-The Box is now a native Linux app, written with GTK4 and GStreamer. It replaces the Windows app, whose last release is 0.1.4.
+**Play Xbox Cloud Gaming and Remote Play on Linux, with 30 FPS games shown at 60.**
+
+The Box is now a native Linux app. It replaces the Windows app, whose last release is 0.1.4.
+
+### How to install
+
+On Arch Linux, Omarchy and similar:
+
+```bash
+sudo pacman -S --needed gtk4 libnice gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va gst-libav
+cd /tmp
+curl -L https://github.com/soyangelromero/the-box/releases/latest/download/the-box-linux-x86_64.tar.gz | tar xz
+sh the-box/install.sh
+```
+
+Then open **The Box** from your apps menu. More help in [English](https://github.com/soyangelromero/the-box#install) and [Spanish](https://github.com/soyangelromero/the-box/blob/main/README.es.md#instalar).
 
 ### Added
 
-- Extra smoothness: games below 60 FPS are shown at 60, by drawing the missing pictures on the graphics card. Turn it on or off with `F10`.
+- Extra smoothness (frame generation): games below 60 FPS, such as Grand Theft Auto VI, are shown at 60. Turn it on or off with `F10`.
 - Cloud gaming and Remote Play without a browser, with video decoded by the graphics card.
 - Home, library and consoles that can be used entirely with a controller.
 - Voice chat with echo and noise removal, and clearer sound for Bluetooth headphones in call mode.
