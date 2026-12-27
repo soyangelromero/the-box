@@ -88,7 +88,7 @@ void main() {
             weight *= 0.02 + 0.5 * max(in_first, in_second);
             gap = min(gap, 3.0);
         }
-        weight /= 1.0 + gap * gap * 0.12;
+        weight /= 1.0 + gap * gap * 0.05;
         // A light that goes from one to the other shines over the rest.
         if (i < blocks) {
             weight *= 1.0 + 12.0 * lights[i] * min(before, after);

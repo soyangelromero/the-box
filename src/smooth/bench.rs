@@ -54,6 +54,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--pace") {
         return pace(&mut engine, size, &mut next);
     }
+    if let Some(at) = args.iter().position(|arg| arg == "--fill") {
+        return fill(&mut engine, size, &mut next, &args[at + 1..]);
+    }
     let mut first = next().ok_or("empty video")?;
     let frame = engine.upload(size, TILED, &first.0, &first.1)?;
     engine.push(&frame)?;
@@ -127,6 +130,66 @@ pub fn run(args: &[String]) -> Result<(), String> {
         totals[totals.len() * 95 / 100],
         totals[totals.len() - 1]
     );
+    Ok(())
+}
+
+type Planes = (Vec<u8>, Vec<u8>);
+
+/// Draws what is missing in a video that has only the pictures of the game, and
+/// writes them all, in grey and at half the size: `--fill out.raw lengths`,
+/// with the length of each stretch without cuts.
+fn fill(
+    engine: &mut Engine,
+    size: (u32, u32),
+    next: &mut dyn FnMut() -> Option<Planes>,
+    args: &[String],
+) -> Result<(), String> {
+    use std::io::Write;
+    let [out, lengths, ..] = args else {
+        return Err("--fill out.raw lengths".to_string());
+    };
+    let mut out =
+        std::io::BufWriter::new(std::fs::File::create(out).map_err(|err| err.to_string())?);
+    let width = size.0 as usize;
+    let mut write = |luma: &[u8]| {
+        let half: Vec<u8> = luma
+            .chunks_exact(width * 2)
+            .flat_map(|rows| {
+                let (up, down) = rows.split_at(width);
+                let (up, down) = (up.as_chunks::<2>().0, down.as_chunks::<2>().0);
+                up.iter().zip(down).map(|(a, b)| {
+                    let total: u16 = a.iter().chain(b).map(|pixel| u16::from(*pixel)).sum();
+                    (total / 4) as u8
+                })
+            })
+            .collect();
+        out.write_all(&half).map_err(|err| err.to_string())
+    };
+    let folder = args.get(2);
+    let mut index = 0;
+    for length in lengths.split(' ').filter_map(|text| text.parse().ok()) {
+        for place in 0..length {
+            let picture = next().ok_or("short video")?;
+            let frame = engine.upload(size, TILED, &picture.0, &picture.1)?;
+            engine.push(&frame)?;
+            if place > 0 {
+                engine.change();
+                engine.follow()?;
+                let drawn = engine.between(0.5)?;
+                let drawn = engine.download(&drawn)?;
+                write(&drawn.0)?;
+                if let Some(folder) = folder {
+                    let mut planar = drawn.0;
+                    planar.extend(drawn.1.iter().step_by(2));
+                    planar.extend(drawn.1.iter().skip(1).step_by(2));
+                    std::fs::write(format!("{folder}/{index:03}.yuv"), planar)
+                        .map_err(|err| err.to_string())?;
+                }
+                index += 1;
+            }
+            write(&picture.0)?;
+        }
+    }
     Ok(())
 }
 

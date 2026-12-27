@@ -84,6 +84,9 @@ pub struct Engine {
     size: (u32, u32),
     pictures: [Picture; 2],
     fields: Vec<Surface>,
+    /// Where the blocks of the second picture were halfway.
+    landed: Option<Surface>,
+    depth: Option<glow::Renderbuffer>,
     settled: Surface2,
     /// Where the game writes over the picture, now and before.
     fixed: Surface2,
@@ -96,6 +99,9 @@ pub struct Engine {
     leftovers: Pass,
     coarse: Pass,
     refine: Pass,
+    touch: Pass,
+    gaps: Pass,
+    land: Pass,
     median: Pass,
     lamp: Pass,
     lamps: Pass,
@@ -179,12 +185,23 @@ impl Engine {
         let changes = pass("", include_str!("shaders/change.frag"))?;
         let leftovers = pass("", include_str!("shaders/leftover.frag"))?;
         let coarse = pass(
-            "#define COARSE\n#define REACH_X 11\n#define REACH_Y 5\n#define SPREAD 1.25\n#define ROUNDS 1\n#define ENOUGH 0.0\n",
+            "#define COARSE\n#define ARRIVED\n#define REACH_X 11\n#define REACH_Y 5\n#define SPREAD 1.25\n#define ROUNDS 1\n#define ENOUGH 0.0\n",
             search,
         )?;
         let refine = pass(
+            "#define ARRIVED\n#define SPREAD 1.5\n#define ROUNDS 1\n#define ENOUGH 0.7\n",
+            search,
+        )?;
+        let touch = pass(
             "#define SPREAD 1.5\n#define ROUNDS 1\n#define ENOUGH 0.7\n",
             search,
+        )?;
+        let gaps = pass("", include_str!("shaders/gaps.frag"))?;
+        let land = Pass::with_vertices(
+            &gl,
+            "#define CLEAR 1.0\n#define AROUND 0.1\n#define WIDE 2.0\n",
+            include_str!("shaders/land.vert"),
+            include_str!("shaders/land.frag"),
         )?;
         let median = pass("", include_str!("shaders/median.frag"))?;
         let lamps = include_str!("shaders/lamps.frag");
@@ -207,6 +224,8 @@ impl Engine {
             size: (0, 0),
             pictures: [Picture::empty(), Picture::empty()],
             fields: Vec::new(),
+            landed: None,
+            depth: None,
             settled: Surface2::default(),
             fixed: Surface2::default(),
             written: None,
@@ -217,6 +236,9 @@ impl Engine {
             leftovers,
             coarse,
             refine,
+            touch,
+            gaps,
+            land,
             median,
             lamp,
             lamps,
@@ -269,6 +291,26 @@ impl Engine {
             let surface = self.surface(size, glow::RGBA16F)?;
             self.fields.push(surface);
         }
+        let landed = self.surface(self.fields[0].size, glow::RGBA16F)?;
+        self.landed = Some(landed);
+        // SAFETY: plain creation; the frame of `landed` is still bound.
+        unsafe {
+            let depth = self.gl.create_renderbuffer()?;
+            self.depth = Some(depth);
+            self.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
+            self.gl.renderbuffer_storage(
+                glow::RENDERBUFFER,
+                glow::DEPTH_COMPONENT16,
+                landed.size.0,
+                landed.size.1,
+            );
+            self.gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                Some(depth),
+            );
+        }
         for index in 0..2 {
             let surface = self.surface(self.fields[0].size, glow::RGBA16F)?;
             self.clear(surface);
@@ -289,6 +331,11 @@ impl Engine {
 
     fn release_surfaces(&mut self) {
         let mut surfaces: Vec<Surface> = std::mem::take(&mut self.fields);
+        surfaces.extend(self.landed.take());
+        if let Some(depth) = self.depth.take() {
+            // SAFETY: created on this context and dropped only here.
+            unsafe { self.gl.delete_renderbuffer(depth) };
+        }
         surfaces.extend(self.change.take());
         surfaces.extend(self.written.take());
         for slot in self.settled.0.iter_mut().chain(&mut self.fixed.0) {
@@ -509,6 +556,17 @@ impl Engine {
         textures: &[(&str, glow::Texture)],
         values: &[(&str, &[f32])],
     ) {
+        self.draw_shape(pass, target, textures, values, (glow::TRIANGLES, 3));
+    }
+
+    fn draw_shape(
+        &self,
+        pass: &Pass,
+        target: Surface,
+        textures: &[(&str, glow::Texture)],
+        values: &[(&str, &[f32])],
+        (shape, corners): (u32, i32),
+    ) {
         // SAFETY: every object belongs to the current context.
         unsafe {
             let gl = &self.gl;
@@ -536,7 +594,7 @@ impl Engine {
                 gl.finish();
                 std::time::Instant::now()
             });
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.draw_arrays(shape, 0, corners);
             #[cfg(feature = "preview")]
             if let Some(started) = started {
                 gl.finish();
@@ -721,13 +779,22 @@ impl Engine {
         let [Some(settled), Some(past)] = self.settled.0 else {
             return Err("not prepared".to_string());
         };
+        let landed = self.landed.ok_or("not prepared")?;
         let mut guess = past;
         for level in (0..LEVELS).rev() {
             let coarse = level == LEVELS - 1;
             let unit = [(4 << level) as f32];
             let smoothness = [if coarse { 0.15 } else { 0.25 }];
+            if level == 0 {
+                self.land(guess, landed, &full);
+                guess = landed;
+            }
             self.draw(
-                if coarse { &self.coarse } else { &self.refine },
+                match level {
+                    0 => &self.touch,
+                    _ if coarse => &self.coarse,
+                    _ => &self.refine,
+                },
                 self.fields[level],
                 &[
                     ("first", self.pictures[0].lamps[level].texture),
@@ -746,6 +813,23 @@ impl Engine {
         self.draw(&self.median, settled, &[("guess", guess.texture)], &[]);
         self.settled.0.swap(0, 1);
         self.find_text()
+    }
+
+    /// Takes the movement of what arrived to where it was halfway.
+    fn land(&self, arrived: Surface, landed: Surface, full: &[f32]) {
+        let textures = [("arrived", arrived.texture)];
+        self.draw(&self.gaps, landed, &textures, &[("full", full)]);
+        // SAFETY: plain state of the current context, left as it was.
+        unsafe {
+            self.gl.enable(glow::DEPTH_TEST);
+            self.gl.clear_depth_f32(1.0);
+            self.gl.clear(glow::DEPTH_BUFFER_BIT);
+        }
+        let blocks = arrived.size.0 * arrived.size.1;
+        let points = (glow::POINTS, blocks);
+        self.draw_shape(&self.land, landed, &textures, &[("full", full)], points);
+        // SAFETY: as above.
+        unsafe { self.gl.disable(glow::DEPTH_TEST) };
     }
 
     fn find_text(&mut self) -> Result<(), String> {
@@ -826,11 +910,20 @@ impl Picture {
 
 impl Pass {
     fn new(gl: &glow::Context, defines: &str, body: &str) -> Result<Self, String> {
+        Self::with_vertices(gl, defines, SCREEN, body)
+    }
+
+    fn with_vertices(
+        gl: &glow::Context,
+        defines: &str,
+        vertices: &str,
+        body: &str,
+    ) -> Result<Self, String> {
         // SAFETY: plain creation on the current context.
         unsafe {
             let program = gl.create_program()?;
             let sources = [
-                (glow::VERTEX_SHADER, format!("{COMMON}{SCREEN}")),
+                (glow::VERTEX_SHADER, format!("{COMMON}{defines}{vertices}")),
                 (glow::FRAGMENT_SHADER, format!("{COMMON}{defines}{body}")),
             ];
             for (kind, source) in sources {

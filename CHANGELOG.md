@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-27
+
+**Extra smoothness no longer loses things when the camera turns fast.**
+
+### How to install
+
+Follow the two steps for your system, in [English](https://github.com/soyangelromero/the-box#install) or [Spanish](https://github.com/soyangelromero/the-box/blob/main/README.es.md#instalar). If you already have The Box, repeat step 2 to update.
+
+### Fixed
+
+- Windows, signs and people could vanish for an instant, or show dark patches, when the camera turned quickly in games helped to 60 FPS, such as Grand Theft Auto VI. The app now looks for where each thing came from, instead of what looks alike halfway.
+
 ## [0.3.1] - 2026-12-26
 
 **The Box now also installs on Debian 13, Ubuntu 26.04 and Fedora.**

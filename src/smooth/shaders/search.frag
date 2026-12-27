@@ -1,5 +1,9 @@
-// Finds how each block moved from the first picture to the second, seen from
-// the moment halfway between both. Vectors are in pixels of the full picture.
+// Finds how each block moved from the first picture to the second. Vectors are
+// in pixels of the full picture.
+//
+// Most of the search looks for where each block of the second came from: seen
+// from halfway, a wall over a wall fits as well as a window over itself, and
+// the window would vanish. Only the last touch is given from halfway.
 uniform sampler2D first;
 uniform sampler2D second;
 uniform sampler2D guess;
@@ -17,15 +21,30 @@ const vec2 places[SAMPLES] = vec2[](vec2(-1.75, -0.25), vec2(-1.25, 1.25), vec2(
 
 vec2 uv;
 vec2 centre;
+#ifdef ARRIVED
+vec2 here[SAMPLES];
+const float BEFORE = 1.0;
+#else
+const float BEFORE = 0.5;
+#endif
+
+vec2 later(int i, vec2 at) {
+#ifdef ARRIVED
+    return here[i];
+#else
+    return texture(second, at).rg;
+#endif
+}
 
 float mismatch(vec2 motion) {
-    vec2 half_way = motion * 0.5 / full;
+    vec2 back = motion * BEFORE / full;
+    vec2 ahead = motion * (1.0 - BEFORE) / full;
     vec2 step = unit / full;
     float total = 0.0;
     for (int i = 0; i < SAMPLES; i++) {
         vec2 at = uv + places[i] * SPREAD * step;
-        vec2 before = texture(first, at - half_way).rg;
-        vec2 after = texture(second, at + half_way).rg;
+        vec2 before = texture(first, at - back).rg;
+        vec2 after = later(i, at + ahead);
         // Dark over dark fits as well as a light over itself, but only one of
         // them tells where the light went.
         total += abs(before.r - after.r) - 0.35 * min(before.g, after.g);
@@ -34,13 +53,23 @@ float mismatch(vec2 motion) {
         + smoothness * length(motion - centre) / unit;
 }
 
-// How much of a light goes along with this movement.
-float light(vec2 motion) {
-    float most = 0.0;
-    // Only the finest search is used to draw.
-    if (unit > 4.5) {
-        return most;
+#ifdef ARRIVED
+// How easy to tell apart the block is.
+float extra(vec2 motion) {
+    float middle = 0.0;
+    for (int i = 0; i < SAMPLES; i++) {
+        middle += here[i].r / float(SAMPLES);
     }
+    float total = 0.0;
+    for (int i = 0; i < SAMPLES; i++) {
+        total += abs(here[i].r - middle);
+    }
+    return total * 255.0 / float(SAMPLES);
+}
+#else
+// How much of a light goes along with this movement.
+float extra(vec2 motion) {
+    float most = 0.0;
     vec2 half_way = motion * 0.5 / full;
     for (int i = 0; i < SAMPLES; i++) {
         vec2 at = uv + places[i] * SPREAD * unit / full;
@@ -48,6 +77,7 @@ float light(vec2 motion) {
     }
     return most;
 }
+#endif
 
 void consider(vec2 motion, inout vec3 best) {
     float cost = mismatch(motion);
@@ -58,6 +88,11 @@ void consider(vec2 motion, inout vec3 best) {
 
 void main() {
     uv = gl_FragCoord.xy / target;
+#ifdef ARRIVED
+    for (int i = 0; i < SAMPLES; i++) {
+        here[i] = texture(second, uv + places[i] * SPREAD * unit / full).rg;
+    }
+#endif
 #ifdef COARSE
     centre = vec2(0.0);
     vec3 best = vec3(0.0, 0.0, mismatch(vec2(0.0)) - 0.5);
@@ -87,7 +122,7 @@ void main() {
     consider(vec2(0.0), best);
 #endif
     if (best.z < ENOUGH) {
-        field = vec4(best.xy, max(best.z, 0.0), light(best.xy));
+        field = vec4(best.xy, max(best.z, 0.0), extra(best.xy));
         return;
     }
     float reach = unit;
@@ -99,5 +134,5 @@ void main() {
         consider(from - vec2(0.0, reach), best);
         reach *= 0.5;
     }
-    field = vec4(best.xy, max(best.z, 0.0), light(best.xy));
+    field = vec4(best.xy, max(best.z, 0.0), extra(best.xy));
 }
