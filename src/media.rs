@@ -2422,6 +2422,11 @@ impl StreamController {
         }
     }
 
+    /// Leaves a line in the log of the game.
+    pub fn note(&self, message: &str) {
+        self.shared.log.write(message);
+    }
+
     /// Answers a text the game asked for, or tells it that there is none.
     pub fn answer_text(&self, id: &str, text: Option<&str>) {
         let shared = &self.shared;

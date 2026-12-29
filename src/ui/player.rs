@@ -48,6 +48,7 @@ pub enum PlayerAction {
     CopyLog,
     ToggleHud,
     ToggleMicrophone,
+    WriteToConsole,
     ToggleFullscreen,
     Settings,
     Keyframe,
@@ -460,6 +461,8 @@ struct PlayerInner {
     toolbar_buttons: Vec<Button>,
     hud_button: Button,
     microphone_button: Button,
+    /// Only on the player's own console, which never asks for a text.
+    write_button: Button,
     microphone_icon: Icon,
     /// Says that the microphone is open, also while the bar is hidden.
     voice_badge: GtkBox,
@@ -980,6 +983,11 @@ impl PlayerView {
         let hud_button = toolbar_button(&Icon::new(icons::STATS, 20), PlayerAction::ToggleHud);
         let microphone_icon = Icon::new(icons::MIC_OFF, 20);
         let microphone_button = toolbar_button(&microphone_icon, PlayerAction::ToggleMicrophone);
+        let write_button = toolbar_button(
+            &Icon::new(icons::KEYBOARD, 20),
+            PlayerAction::WriteToConsole,
+        );
+        write_button.set_visible(false);
         let keyframe_button =
             toolbar_button(&Icon::new(icons::REFRESH_IMAGE, 20), PlayerAction::Keyframe);
         let settings_button =
@@ -990,6 +998,7 @@ impl PlayerView {
         let toolbar_buttons = vec![
             hud_button.clone(),
             microphone_button.clone(),
+            write_button.clone(),
             keyframe_button.clone(),
             settings_button.clone(),
             fullscreen_button.clone(),
@@ -1055,6 +1064,7 @@ impl PlayerView {
             toolbar_buttons,
             hud_button,
             microphone_button,
+            write_button,
             microphone_icon,
             voice_badge,
             voice: Cell::new(VoiceState::Off),
@@ -1182,6 +1192,7 @@ impl PlayerView {
         let inner = &self.inner;
         inner.stop_toolbar_timer();
         inner.model.borrow_mut().begin(kind);
+        inner.write_button.set_visible(kind == StreamKind::Home);
         *inner.target.borrow_mut() = target.trim().to_string();
         *inner.failure.borrow_mut() = None;
         inner.had_video.set(false);
@@ -1501,6 +1512,14 @@ impl PlayerView {
                     "Refrescar la imagen si se ve mal",
                     "Refresh the picture if it looks broken",
                     "Atualizar a imagem se estiver ruim",
+                ),
+            ),
+            (
+                &inner.write_button,
+                tr(
+                    "Escribir en la consola (Ctrl+Shift+T)",
+                    "Type on the console (Ctrl+Shift+T)",
+                    "Escrever no console (Ctrl+Shift+T)",
                 ),
             ),
             (

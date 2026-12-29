@@ -60,6 +60,7 @@ use textbox::TextBox;
 use crate::auth::{self, AuthCoordinator, PollResult};
 use crate::catalog;
 use crate::config::{AppConfig, StreamResolution};
+use crate::console_text::{self, Delivery, Outcome};
 use crate::gamepad::GamepadManager;
 use crate::i18n::{self, tr};
 use crate::media::{self, StreamController};
@@ -88,6 +89,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 const OFFERING_REFRESH_MARGIN_SECS: u64 = 5400;
 /// Reloading the dashboard only needs tokens that are still valid.
 const RELOAD_REFRESH_MARGIN_SECS: u64 = 120;
+/// Stands for the id of a question when it is the player who wants to write.
+const CONSOLE_TEXT_ID: &str = "the-box-console";
 const ESC_CONFIRM_WINDOW_MS: u64 = 2400;
 /// How much the artwork darkens behind the connection screen.
 const LAUNCH_DIM: f32 = 0.45;
@@ -201,6 +204,12 @@ enum UiMessage {
         names: Vec<String>,
     },
     Microphones(Vec<MicrophoneInfo>),
+    /// How sending a text to the console went. It comes back if it did not.
+    ConsoleText {
+        stream_gen: u64,
+        text: String,
+        delivery: Delivery,
+    },
     /// The model of the dictation is on its way, here or gone.
     DictationModel,
     MemoryMeasured {
@@ -1074,10 +1083,15 @@ impl AppState {
                 && !state.settings_open.get()
                 && !state.text_box.is_open()
                 && Shortcut::new(key, modifiers) == state.microphone_shortcut();
+            let write_key = ctrl
+                && shift
+                && matches!(key, gdk::Key::T | gdk::Key::t)
+                && state.can_write_to_console();
             let is_shortcut = settings_key
                 || hud_key
                 || smooth_key
                 || microphone_key
+                || write_key
                 || search_key
                 || matches!(key, gdk::Key::F11 | gdk::Key::Escape);
             if is_shortcut && !state.shortcut_guard.borrow_mut().on_press(keycode) {
@@ -1101,6 +1115,10 @@ impl AppState {
             }
             if microphone_key {
                 state.toggle_microphone();
+                return glib::Propagation::Stop;
+            }
+            if write_key {
+                state.write_to_console(String::new());
                 return glib::Propagation::Stop;
             }
             if search_key {
@@ -1807,6 +1825,15 @@ impl AppState {
                 self.settings_view.set_memory_snapshot(&snapshot);
             }
             UiMessage::Microphones(list) => self.settings_view.set_microphones(list),
+            UiMessage::ConsoleText {
+                stream_gen,
+                text,
+                delivery,
+            } => {
+                if stream_gen == self.stream_gen.get() {
+                    self.show_console_text(text, &delivery);
+                }
+            }
             UiMessage::DictationModel => {
                 self.settings_view.refresh_dictation();
                 self.text_box.refresh_dictation();
@@ -2521,6 +2548,7 @@ impl AppState {
             PlayerAction::CopyLog => self.copy_stream_log(),
             PlayerAction::ToggleHud => self.toggle_hud(),
             PlayerAction::ToggleMicrophone => self.toggle_microphone(),
+            PlayerAction::WriteToConsole => self.write_to_console(String::new()),
             PlayerAction::ToggleFullscreen => self.toggle_fullscreen(),
             PlayerAction::Settings => self.open_settings(),
             PlayerAction::Keyframe => {
@@ -2746,7 +2774,7 @@ impl AppState {
         self.render_pad_hint();
     }
 
-    fn ask_text(&self, request: TextRequest) {
+    fn ask_text(self: &Rc<Self>, request: TextRequest) {
         if !self.player_view.is_streaming() {
             return;
         }
@@ -2761,10 +2789,118 @@ impl AppState {
         self.sync_pad();
     }
 
-    fn answer_text(&self, text: Option<String>) {
+    /// The player's own console never asks for a text, so the player opens the box.
+    fn can_write_to_console(&self) -> bool {
+        let home = |target: &ActiveTarget| target.kind == StreamKind::Home;
+        self.current_page.get() == "player"
+            && self.player_view.is_streaming()
+            && !self.settings_open.get()
+            && !self.text_box.is_open()
+            && self.active_target.borrow().as_ref().is_some_and(home)
+    }
+
+    fn write_to_console(self: &Rc<Self>, text: String) {
+        if !self.can_write_to_console() {
+            return;
+        }
+        self.ask_text(TextRequest {
+            id: CONSOLE_TEXT_ID.to_string(),
+            title: tr(
+                "Escribe en tu Xbox",
+                "Type on your Xbox",
+                "Escreva no seu Xbox",
+            )
+            .to_string(),
+            description: tr(
+                "Abre primero el teclado en la consola. El texto aparecerá ahí.",
+                "Open the keyboard on the console first. The text will show up there.",
+                "Abra primeiro o teclado no console. O texto vai aparecer lá.",
+            )
+            .to_string(),
+            text,
+            max_length: 0,
+        });
+    }
+
+    fn send_to_console(self: &Rc<Self>, text: String) {
+        let target = self.active_target.borrow().clone();
+        let Some(target) = target.filter(|_| !text.trim().is_empty()) else {
+            return;
+        };
+        self.show_toast(tr(
+            "Enviando a tu Xbox…",
+            "Sending to your Xbox…",
+            "Enviando para o seu Xbox…",
+        ));
+        let auth_coord = self.auth_coord.clone();
+        let auth_generation = auth_coord.generation();
+        let stream_gen = self.stream_gen.get();
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let failed = |trace: String| Delivery {
+                outcome: Outcome::Offline,
+                trace: format!("sign-in: {trace}"),
+            };
+            let delivery = match auth_coord.console_authorization(auth_generation) {
+                Ok(Some(authorization)) => {
+                    console_text::write(&authorization, &target.target_id, &text)
+                }
+                Ok(None) => return,
+                Err(err) => failed(err),
+            };
+            tx.send(UiMessage::ConsoleText {
+                stream_gen,
+                text,
+                delivery,
+            });
+        });
+    }
+
+    fn show_console_text(self: &Rc<Self>, text: String, delivery: &Delivery) {
+        if let Some(controller) = self.active_stream.borrow().as_ref() {
+            controller.note(&format!(
+                "console text: {:?}; {}",
+                delivery.outcome, delivery.trace
+            ));
+        }
+        self.show_toast(match delivery.outcome {
+            Outcome::Written => tr(
+                "Texto enviado a tu Xbox",
+                "Text sent to your Xbox",
+                "Texto enviado para o seu Xbox",
+            ),
+            Outcome::Unconfirmed => tr(
+                "Texto enviado, pero tu Xbox no ha confirmado que lo escribiera",
+                "Text sent, but your Xbox has not confirmed that it wrote it",
+                "Texto enviado, mas o seu Xbox não confirmou que o escreveu",
+            ),
+            Outcome::Refused => tr(
+                "Tu Xbox no aceptó el texto. ¿Está abierto el teclado en la consola?",
+                "Your Xbox did not take the text. Is the keyboard open on the console?",
+                "O seu Xbox não aceitou o texto. O teclado está aberto no console?",
+            ),
+            Outcome::Offline => tr(
+                "No se pudo enviar el texto. Revisa tu conexión y prueba otra vez.",
+                "The text could not be sent. Check your connection and try again.",
+                "Não foi possível enviar o texto. Verifique sua conexão e tente de novo.",
+            ),
+        });
+        // What was said should not have to be said again.
+        if matches!(delivery.outcome, Outcome::Refused | Outcome::Offline) {
+            self.write_to_console(text);
+        }
+    }
+
+    fn answer_text(self: &Rc<Self>, text: Option<String>) {
         let Some(id) = self.close_text_box() else {
             return;
         };
+        if id == CONSOLE_TEXT_ID {
+            if let Some(text) = text {
+                self.send_to_console(text);
+            }
+            return;
+        }
         if let Some(controller) = self.active_stream.borrow().as_ref() {
             controller.answer_text(&id, text.as_deref());
         }

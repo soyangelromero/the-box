@@ -43,6 +43,7 @@ It takes a video of 60 FPS, hides every other picture, draws them again and comp
 | `src/auth.rs`, `src/xbox_api.rs`, `src/catalog.rs` | Sign-in, Xbox services and the list of games |
 | `src/media.rs`, `src/h264.rs`, `src/voice.rs`, `src/call_sound.rs` | Video, sound and microphone, with GStreamer |
 | `src/speech.rs`, `vendor/tinyasr/` | Dictation, in a process of its own, and the library that recognizes the voice, untouched |
+| `src/console_text.rs` | Texts for the player's own console, in Remote Play |
 | `src/smooth/` | Extra smoothness. `cadence.rs` tells new pictures from repeated ones, `gpu.rs` and `shaders/` draw the missing ones, and `timeline.rs` shows each at its moment |
 | `src/gamepad.rs`, `src/protocol.rs` | Controllers and what is sent to the game |
 | `src/ui/` | The interface, with GTK4 |

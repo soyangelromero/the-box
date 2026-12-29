@@ -216,6 +216,24 @@ impl AuthCoordinator {
         clear_tokens_at(&self.token_path())
     }
 
+    /// What the service that manages the consoles takes as identification.
+    pub fn console_authorization(&self, expected_gen: u64) -> Result<Option<String>, String> {
+        let _gate = self.lock_auth_gate();
+        if self.generation() != expected_gen {
+            return Ok(None);
+        }
+        let Some(tokens) = fresh_tokens(Some((self, expected_gen)))? else {
+            return Ok(None);
+        };
+        let agent = build_http_agent();
+        let xbl_token = fetch_xbl_token(&agent, &tokens.access_token)?;
+        let xsts = fetch_xsts_token(&agent, &xbl_token, GAMERTAG_XSTS_RELYING_PARTY)?;
+        let hash = xsts
+            .user_hash
+            .ok_or_else(|| "Xbox authorization did not say who the user is".to_string())?;
+        Ok(Some(format!("XBL3.0 x={hash};{}", xsts.token)))
+    }
+
     pub fn authenticate_from_store_checked(
         &self,
         expected_gen: u64,
@@ -615,6 +633,8 @@ fn fetch_xbl_token(agent: &ureq::Agent, msa_access_token: &str) -> Result<String
 
 struct XstsAuth {
     token: String,
+    /// Goes next to the token in the services that are not of streaming.
+    user_hash: Option<String>,
     gamertag: Option<String>,
 }
 
@@ -647,7 +667,16 @@ fn fetch_xsts_token(
         .and_then(Value::as_str)
         .filter(|gamertag| !gamertag.is_empty())
         .map(str::to_string);
-    Ok(XstsAuth { token, gamertag })
+    let user_hash = value
+        .pointer("/DisplayClaims/xui/0/uhs")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_string);
+    Ok(XstsAuth {
+        token,
+        user_hash,
+        gamertag,
+    })
 }
 
 struct GssvLogin {
@@ -934,11 +963,10 @@ fn xcloud_login(
         })
 }
 
-fn authenticate_from_store_inner(
-    bypass_ip: Option<&str>,
-    preferred_region: &str,
+/// The saved tokens, renewed if they are about to expire.
+fn fresh_tokens(
     coordinator: Option<(&AuthCoordinator, u64)>,
-) -> Result<Option<AuthSession>, String> {
+) -> Result<Option<StoredMsaTokens>, String> {
     let mut tokens = load_tokens()?;
     if is_token_expired(tokens.expires_at_unix) {
         let refreshed = refresh_msa_token(&tokens.refresh_token)?;
@@ -957,7 +985,17 @@ fn authenticate_from_store_inner(
             return Ok(None);
         }
     }
+    Ok(Some(tokens))
+}
 
+fn authenticate_from_store_inner(
+    bypass_ip: Option<&str>,
+    preferred_region: &str,
+    coordinator: Option<(&AuthCoordinator, u64)>,
+) -> Result<Option<AuthSession>, String> {
+    let Some(tokens) = fresh_tokens(coordinator)? else {
+        return Ok(None);
+    };
     let agent = build_http_agent();
     let SignIn {
         msal_lpt,

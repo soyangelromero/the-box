@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-29
+
+**Type and dictate on your own Xbox too, with Remote Play.**
+
+### How to install
+
+Follow the two steps for your system, in [English](https://github.com/soyangelromero/the-box#install) or [Spanish](https://github.com/soyangelromero/the-box/blob/main/README.es.md#instalar). If you already have The Box, repeat step 2 to update.
+
+### Added
+
+- In Remote Play, open the keyboard of the Xbox and press `Ctrl + Shift + T`, or the new keyboard button in the bar at the top. Type or dictate, and the text shows up on the console.
+- If the text does not get through, The Box tells you and keeps it, so you can try again.
+
+Your voice still never leaves your computer. In Remote Play only the finished text is sent, through the servers of Xbox. It has been tried with the keyboard of the Xbox itself; a game that draws its own keyboard may not take the text.
+
 ## [0.4.0] - 2026-12-29
 
 **Talk instead of typing: The Box now has its own dictation.**

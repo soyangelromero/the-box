@@ -1621,9 +1621,9 @@ fn build_settings_inner(
     );
     append_hint(&general_section, &mut refreshers, || {
         tr(
-            "Con el teclado del PC, The Box abre un cuadro cuando el juego pide un texto. Si solo juegas con el mando, deja el de Xbox. Se aplica desde la próxima partida.",
-            "With the computer keyboard, The Box opens a box when the game asks for a text. If you only play with a controller, keep the Xbox one. It applies from the next game on.",
-            "Com o teclado do PC, o The Box abre uma caixa quando o jogo pede um texto. Se você só joga com o controle, deixe o do Xbox. Vale a partir da próxima partida.",
+            "Con el teclado del PC, The Box abre un cuadro cuando el juego pide un texto. Si solo juegas con el mando, deja el de Xbox. Se aplica desde la próxima partida. En Remote Play, el cuadro lo abres tú con Ctrl+Shift+T.",
+            "With the computer keyboard, The Box opens a box when the game asks for a text. If you only play with a controller, keep the Xbox one. It applies from the next game on. In Remote Play you open the box, with Ctrl+Shift+T.",
+            "Com o teclado do PC, o The Box abre uma caixa quando o jogo pede um texto. Se você só joga com o controle, deixe o do Xbox. Vale a partir da próxima partida. No Remote Play, você abre a caixa com Ctrl+Shift+T.",
         )
     });
     general_page.append(&general_section);

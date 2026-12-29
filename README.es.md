@@ -56,7 +56,7 @@ También cuida lo que suele parpadear con la generación de fotogramas: los giro
 - **Usar solo el mando**, desde el sofá, también en los menús. La vibración también funciona
 - **Hablar con tus amigos**, sin eco ni ruido en tu voz
 - **Dictar los mensajes** en vez de escribirlos, sin que tu voz salga de tu PC
-- **Escribir con tu teclado** cuando un juego pide un nombre o un mensaje
+- **Escribir con tu teclado** cuando un juego pide un nombre o un mensaje, en la nube o en tu propia Xbox
 - **Ver cómo va tu conexión**: ping, FPS, datos perdidos y más
 - **Elegir el servidor más cercano**, medido desde tu casa
 - **Usarla en español, inglés o portugués de Brasil**
@@ -151,6 +151,10 @@ Para jugar desde la nube necesitas un [plan que lo incluya, o un juego que lo pe
 
 En la consola, abre **Configuración → Dispositivos y conexiones → Características remotas** y actívalas. Después inicia sesión en The Box con la misma cuenta y tu consola aparecerá en la pantalla de inicio.
 
+### ¿Puedo escribir o dictar en Remote Play?
+
+Sí. Abre el teclado en la Xbox, pulsa `Ctrl + Mayús + T` y escribe o dicta. El texto llega a la consola a través de los servidores de Xbox, pero tu voz se queda en tu PC. Si un juego usa un teclado propio, puede que el texto no le llegue.
+
 ### ¿Qué tarjeta gráfica necesito?
 
 Basta con una integrada. Está probada en Intel. En AMD también debería funcionar, pero nadie lo ha confirmado aún: [cuéntanoslo](https://github.com/soyangelromero/the-box/issues) si la pruebas.
@@ -170,6 +174,7 @@ Inicias sesión en la página de Microsoft, así que The Box nunca ve tu contras
 | `F10` | Activar o desactivar los 60 FPS |
 | `Ctrl + Mayús + S` | Mostrar las estadísticas |
 | `Ctrl + Mayús + M` | Encender o apagar el micrófono |
+| `Ctrl + Mayús + T` | Escribir o dictar en tu Xbox, en Remote Play |
 | `F9` | Ajustes |
 | `F11` | Pantalla completa |
 | `Ctrl + F` | Buscar un juego |

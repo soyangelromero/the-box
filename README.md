@@ -56,7 +56,7 @@ It also takes care of what usually flickers with frame generation: fast turns, c
 - **Use only the controller**, from the sofa, also in the menus. Vibration works too
 - **Talk to your friends**, with echo and noise removed from your voice
 - **Dictate your messages** instead of typing them, and your voice never leaves your PC
-- **Type with your keyboard** when a game asks for a name or a message
+- **Type with your keyboard** when a game asks for a name or a message, from the cloud or on your own Xbox
 - **See how your connection is doing**: ping, FPS, lost data and more
 - **Choose the closest server**, measured from your home
 - **Use it in English, Spanish or Brazilian Portuguese**
@@ -151,6 +151,10 @@ To play from the cloud you need a [plan that includes it, or a game that allows 
 
 On the console, open **Settings → Devices & connections → Remote features** and turn them on. Then sign in to The Box with the same account, and your console will be on the home screen.
 
+### Can I type or dictate in Remote Play?
+
+Yes. Open the keyboard on the Xbox, press `Ctrl + Shift + T` and type or dictate. The text goes to the console through the servers of Xbox, but your voice stays on your PC. A game that draws its own keyboard may not take it.
+
 ### Which graphics card do I need?
 
 An integrated one is enough. It has been tested on Intel. AMD should work too, but nobody has confirmed it yet: [tell us](https://github.com/soyangelromero/the-box/issues) if you try it.
@@ -170,6 +174,7 @@ You sign in on the page of Microsoft, so The Box never sees your password. Your 
 | `F10` | Turn the 60 FPS on or off |
 | `Ctrl + Shift + S` | Show statistics |
 | `Ctrl + Shift + M` | Microphone on or off |
+| `Ctrl + Shift + T` | Type or dictate on your Xbox, in Remote Play |
 | `F9` | Settings |
 | `F11` | Full screen |
 | `Ctrl + F` | Search for a game |

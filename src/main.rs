@@ -13,6 +13,7 @@ mod types;
 mod auth;
 mod call_sound;
 mod catalog;
+mod console_text;
 mod gamepad;
 mod h264;
 mod media;
