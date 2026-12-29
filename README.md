@@ -55,6 +55,7 @@ It also takes care of what usually flickers with frame generation: fast turns, c
 - **Play on your own Xbox** from the PC, and turn it on from the app
 - **Use only the controller**, from the sofa, also in the menus. Vibration works too
 - **Talk to your friends**, with echo and noise removed from your voice
+- **Dictate your messages** instead of typing them, and your voice never leaves your PC
 - **Type with your keyboard** when a game asks for a name or a message
 - **See how your connection is doing**: ping, FPS, lost data and more
 - **Choose the closest server**, measured from your home
@@ -194,4 +195,4 @@ If you like The Box, **leave a star ⭐** so more people can find it. You can al
 
 [MIT license](LICENSE) · [What changed](CHANGELOG.md) · [Security](SECURITY.md)
 
-The Box is not an official app. Microsoft, Xbox and Rockstar Games do not sponsor or support it, and the games shown belong to their owners. Text uses [Selawik](https://github.com/microsoft/Selawik) (SIL OFL) and the icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
+The Box is not an official app. Microsoft, Xbox and Rockstar Games do not sponsor or support it, and the games shown belong to their owners. Text uses [Selawik](https://github.com/microsoft/Selawik) (SIL OFL) and the icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). Dictation uses [TinyASR](https://github.com/dkaraush/tinyasr) (Apache 2.0).

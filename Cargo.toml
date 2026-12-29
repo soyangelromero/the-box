@@ -1,6 +1,6 @@
 [package]
 name = "the-box"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Native Xbox Cloud Gaming and Remote Play for Linux, with 30 FPS games shown at 60"
 license = "MIT"
@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 dirs = "7"
 evdev = "0.13"
+flate2 = "1"
 glow = "0.18.0"
 gstreamer = "0.24"
 gstreamer-allocators = "0.24"
@@ -23,6 +24,7 @@ libc = "0.2"
 pango = { version = "0.21", features = ["v1_56"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tinyasr = { path = "vendor/tinyasr" }
 ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }

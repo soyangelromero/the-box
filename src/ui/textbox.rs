@@ -7,10 +7,11 @@ use gtk4::prelude::*;
 use gtk4::{glib, Align, Box as GtkBox, Button, Entry, Label, Orientation};
 
 use crate::i18n::tr;
+use crate::speech::{self, ModelState};
 use crate::types::TextRequest;
 
 use super::art::Icon;
-use super::dictation::{Dictation, Phase};
+use super::dictation::{Dictation, DictationChoice, News, Phase, Problem};
 use super::icons;
 
 struct TextBoxInner {
@@ -22,8 +23,10 @@ struct TextBoxInner {
     dictate_label: Label,
     /// The button of the controller that dictates, while it is in use.
     dictate_pad: Label,
-    dictation: Option<Rc<Dictation>>,
-    dictation_failed: Cell<bool>,
+    dictation: Rc<Dictation>,
+    problem: Cell<Option<Problem>>,
+    /// Asks for the model the dictation of The Box needs.
+    on_download: Box<dyn Fn()>,
     counter: Label,
     cancel_button: Button,
     send_button: Button,
@@ -59,34 +62,76 @@ fn fitting(text: &str, max: usize) -> &str {
 
 impl TextBoxInner {
     fn phase(&self) -> Phase {
-        let dictation = self.dictation.as_ref();
-        dictation.map_or(Phase::Idle, |dictation| dictation.phase())
+        self.dictation.phase()
+    }
+
+    /// The state of the model, if it is still needed to dictate.
+    fn missing_model(&self) -> Option<ModelState> {
+        let state = self.dictation.is_own().then(speech::model_state)?;
+        (state != ModelState::Ready).then_some(state)
     }
 
     fn render_dictation(&self) {
         let phase = self.phase();
-        self.dictate_label.set_label(match phase {
-            Phase::Idle => tr("Dictar", "Dictate", "Ditar"),
-            Phase::Listening => tr("Terminar", "Finish", "Terminar"),
-            Phase::Writing => tr("Escribiendo…", "Writing…", "Escrevendo…"),
+        let missing = self.missing_model();
+        self.dictate_label.set_label(&match (phase, missing) {
+            (Phase::Idle, Some(ModelState::Downloading(percent))) => {
+                let text = tr("Descargando…", "Downloading…", "Baixando…");
+                format!("{text} {percent}\u{a0}%")
+            }
+            (Phase::Idle, Some(_)) => {
+                let text = tr("Descargar dictado", "Download dictation", "Baixar ditado");
+                format!("{text} ({}\u{a0}MB)", speech::DOWNLOAD_MB)
+            }
+            (Phase::Idle, None) => tr("Dictar", "Dictate", "Ditar").to_string(),
+            (Phase::Opening, _) => tr("Abriendo…", "Opening…", "Abrindo…").to_string(),
+            (Phase::Listening, _) => tr("Terminar", "Finish", "Terminar").to_string(),
+            (Phase::Writing, _) => tr("Escribiendo…", "Writing…", "Escrevendo…").to_string(),
         });
         if phase == Phase::Listening {
             self.dictate_button.add_css_class("listening");
         } else {
             self.dictate_button.remove_css_class("listening");
         }
-        self.dictate_button.set_sensitive(phase != Phase::Writing);
+        let busy = matches!(phase, Phase::Opening | Phase::Writing)
+            || matches!(missing, Some(ModelState::Downloading(_)));
+        self.dictate_button.set_sensitive(!busy);
         self.send_button.set_sensitive(phase == Phase::Idle);
     }
 
     fn dictate(&self) {
         // The text goes to whatever has the focus.
         self.entry.grab_focus_without_selecting();
-        if let Some(dictation) = &self.dictation {
-            self.dictation_failed.set(false);
-            self.render();
-            dictation.toggle();
+        self.problem.set(None);
+        self.render();
+        if self.missing_model().is_some() {
+            (self.on_download)();
+        } else {
+            self.dictation.toggle();
         }
+    }
+
+    /// Writes what was said where the cursor is, apart from the word before.
+    fn write(&self, said: &str) {
+        self.entry.delete_selection();
+        let mut position = self.entry.position();
+        let before = self.entry.chars(0, position);
+        let mut text = said.to_string();
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            text.insert(0, ' ');
+        }
+        self.entry.insert_text(&text, &mut position);
+        self.entry.set_position(position);
+    }
+
+    fn hear(&self, news: News) {
+        match news {
+            News::Phase => {}
+            News::Failed(problem) => self.problem.set(Some(problem)),
+            News::Text(text) => self.write(&text),
+        }
+        self.render();
+        self.render_dictation();
     }
 
     fn fitting_text(&self) -> String {
@@ -119,11 +164,13 @@ impl TextBoxInner {
             String::as_str,
         );
         self.title.set_label(title);
-        let detail = if self.dictation_failed.get() {
+        let detail = if let Some(problem) = self.problem.get() {
+            problem.text()
+        } else if self.missing_model() == Some(ModelState::Failed) {
             tr(
-                "Superwhisper no pudo empezar a dictar.",
-                "Superwhisper could not start dictating.",
-                "O Superwhisper não conseguiu começar a ditar.",
+                "No se pudo descargar el dictado. Revisa tu conexión y prueba otra vez.",
+                "The dictation could not be downloaded. Check your connection and try again.",
+                "Não foi possível baixar o ditado. Verifique sua conexão e tente de novo.",
             )
         } else {
             titles.next().map_or("", String::as_str)
@@ -140,7 +187,8 @@ impl TextBoxInner {
 
 impl TextBox {
     /// `on_answer` gets the text to send, or nothing if the player gave up.
-    pub fn new(on_answer: Rc<dyn Fn(Option<String>)>) -> Self {
+    /// `on_download` has to get the model of the dictation.
+    pub fn new(on_answer: Rc<dyn Fn(Option<String>)>, on_download: impl Fn() + 'static) -> Self {
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.add_css_class("text-scrim");
         root.set_visible(false);
@@ -197,15 +245,14 @@ impl TextBox {
         let inner = Rc::new_cyclic(|weak: &Weak<TextBoxInner>| TextBoxInner {
             dictation: Dictation::new({
                 let weak = weak.clone();
-                move |_, failed| {
+                move |news| {
                     if let Some(inner) = weak.upgrade() {
-                        inner.dictation_failed.set(failed);
-                        inner.render();
-                        inner.render_dictation();
+                        inner.hear(news);
                     }
                 }
             }),
-            dictation_failed: Cell::new(false),
+            problem: Cell::new(None),
+            on_download: Box::new(on_download),
             dictate_button,
             dictate_label,
             dictate_pad,
@@ -248,7 +295,7 @@ impl TextBox {
                         Phase::Idle => {}
                         // Sending now would leave out what was just said.
                         Phase::Listening => return inner.dictate(),
-                        Phase::Writing => return,
+                        Phase::Opening | Phase::Writing => return,
                     }
                     // Dictation and pasting may bring several lines.
                     let text = inner.fitting_text().replace(['\r', '\n'], " ");
@@ -261,7 +308,6 @@ impl TextBox {
             inner.entry.connect_activate(move |_| send());
         }
         inner.send_button.connect_clicked(move |_| send());
-        inner.dictate_button.set_visible(inner.dictation.is_some());
         {
             let weak = Rc::downgrade(&inner);
             inner.dictate_button.connect_clicked(move |_| {
@@ -284,7 +330,7 @@ impl TextBox {
         self.inner.visible.get()
     }
 
-    pub fn open(&self, request: TextRequest) {
+    pub fn open(&self, request: TextRequest, dictation: DictationChoice) {
         let inner = &self.inner;
         let text = fitting(&request.text, request.max_length).to_string();
         let max = i32::try_from(request.max_length).unwrap_or(0);
@@ -292,10 +338,8 @@ impl TextBox {
         inner.request.replace(Some(request));
         inner.visible.set(true);
         inner.entry.set_text(&text);
-        inner.dictation_failed.set(false);
-        if let Some(dictation) = &inner.dictation {
-            dictation.follow();
-        }
+        inner.problem.set(None);
+        inner.dictation.follow(dictation);
         inner.render();
         inner.render_dictation();
         inner.root.set_visible(true);
@@ -306,9 +350,7 @@ impl TextBox {
     /// Hides the box and returns the id of the question it was answering.
     pub fn close(&self) -> Option<String> {
         self.inner.visible.set(false);
-        if let Some(dictation) = &self.inner.dictation {
-            dictation.unfollow();
-        }
+        self.inner.dictation.unfollow();
         self.inner.root.set_visible(false);
         let request = self.inner.request.take();
         self.inner.entry.set_text("");
@@ -327,10 +369,10 @@ impl TextBox {
 
     /// Gives up the dictation under way, if any, instead of the whole box.
     pub fn cancel_dictation(&self) -> bool {
-        let dictation = self.inner.dictation.as_ref();
-        let Some(dictation) = dictation.filter(|dictation| dictation.takes_escape()) else {
+        let dictation = &self.inner.dictation;
+        if !dictation.takes_escape() {
             return false;
-        };
+        }
         if dictation.phase() != Phase::Idle {
             dictation.cancel();
         }
@@ -353,6 +395,12 @@ impl TextBox {
 
     pub fn focus_text(&self) {
         self.inner.entry.grab_focus_without_selecting();
+    }
+
+    /// The model of the dictation changed.
+    pub fn refresh_dictation(&self) {
+        self.inner.render();
+        self.inner.render_dictation();
     }
 
     pub fn refresh_labels(&self) {

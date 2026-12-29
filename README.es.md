@@ -55,6 +55,7 @@ También cuida lo que suele parpadear con la generación de fotogramas: los giro
 - **Jugar en tu propia Xbox** desde el PC, y encenderla desde la app
 - **Usar solo el mando**, desde el sofá, también en los menús. La vibración también funciona
 - **Hablar con tus amigos**, sin eco ni ruido en tu voz
+- **Dictar los mensajes** en vez de escribirlos, sin que tu voz salga de tu PC
 - **Escribir con tu teclado** cuando un juego pide un nombre o un mensaje
 - **Ver cómo va tu conexión**: ping, FPS, datos perdidos y más
 - **Elegir el servidor más cercano**, medido desde tu casa
@@ -194,4 +195,4 @@ Si te gusta The Box, **deja una estrella ⭐** para que más gente la encuentre.
 
 [Licencia MIT](LICENSE) · [Cambios](CHANGELOG.md) · [Seguridad](SECURITY.md)
 
-The Box no es una app oficial. Microsoft, Xbox y Rockstar Games no la patrocinan ni le dan soporte, y los juegos que se ven pertenecen a sus dueños. El texto usa [Selawik](https://github.com/microsoft/Selawik) (SIL OFL) y los iconos son [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
+The Box no es una app oficial. Microsoft, Xbox y Rockstar Games no la patrocinan ni le dan soporte, y los juegos que se ven pertenecen a sus dueños. El texto usa [Selawik](https://github.com/microsoft/Selawik) (SIL OFL) y los iconos son [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT). El dictado usa [TinyASR](https://github.com/dkaraush/tinyasr) (Apache 2.0).

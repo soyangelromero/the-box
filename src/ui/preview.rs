@@ -17,7 +17,7 @@ use crate::config::AppConfig;
 use crate::media;
 use crate::types::{
     AuthSession, ConnectStage, ConsoleInfo, DeviceCodePrompt, StreamFailure, StreamKind,
-    StreamingRegion,
+    StreamingRegion, TextRequest,
 };
 use crate::xbox_api::XboxApiClient;
 
@@ -207,6 +207,16 @@ fn open(state: &Rc<AppState>, options: &Options) {
                     "settings-system" => 5,
                     _ => 0,
                 });
+            }
+            "text" => {
+                let request = TextRequest {
+                    title: "Escribe un mensaje".to_string(),
+                    max_length: 250,
+                    ..Default::default()
+                };
+                let choice = super::DictationChoice::from_config(&state.config.borrow());
+                state.main_box.set_can_focus(false);
+                state.text_box.open(request, choice);
             }
             "game" => state.home_view.select_for_preview(4),
             "connecting" => {

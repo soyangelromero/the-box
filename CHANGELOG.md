@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+**Talk instead of typing: The Box now has its own dictation.**
+
+### How to install
+
+Follow the two steps for your system, in [English](https://github.com/soyangelromero/the-box#install) or [Spanish](https://github.com/soyangelromero/the-box/blob/main/README.es.md#instalar). If you already have The Box, repeat step 2 to update.
+
+### Added
+
+- Dictation built in, with nothing else to install. When a game asks you for a text, press **Dictate**, or `Y` on the controller, and talk. It understands Spanish, English, Portuguese and Italian.
+- Your voice is turned into text on your own computer and never leaves it. The first time, it downloads 34 MB.
+- **Settings → Voice → Dictation** lets you choose between The Box and Superwhisper, pick the language you speak and try how it goes. If you already dictate with Superwhisper, nothing changes until you choose.
+
 ## [0.3.2] - 2026-12-27
 
 **Extra smoothness no longer loses things when the camera turns fast.**

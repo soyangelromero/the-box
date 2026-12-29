@@ -121,6 +121,114 @@ fn description(source: &str, cleanup: bool) -> String {
     )
 }
 
+/// Prepares the source of a pipeline to listen to `device`.
+fn set_up_source(pipeline: &gst::Pipeline, source: &str, device: &str) {
+    let Some(element) = pipeline.by_name("microphone") else {
+        return;
+    };
+    let has = |name: &str| element.find_property(name).is_some();
+    if source == "pulsesrc" {
+        element.set_property("client-name", "The Box");
+        element.set_property("buffer-time", 80_000i64);
+        element.set_property("latency-time", 10_000i64);
+    }
+    if has("provide-clock") {
+        element.set_property("provide-clock", false);
+    }
+    if !device.is_empty() {
+        if let Some(name) = ["device", "target-object"].into_iter().find(|n| has(n)) {
+            element.set_property(name, device);
+        }
+    }
+}
+
+/// Waits for the first sound of a pipeline, which proves it works.
+fn play(pipeline: &gst::Pipeline) -> Result<(), String> {
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|_| "could not start".to_string())?;
+    let (result, state, _) = pipeline.state(Some(OPEN_TIMEOUT));
+    if result.is_err() || state != gst::State::Playing {
+        return Err("no sound".to_string());
+    }
+    Ok(())
+}
+
+type OnSound = dyn Fn(&[u8]) + Send + Sync;
+
+/// A microphone that hands over plain sound, for the dictation.
+pub struct Recording {
+    pipeline: gst::Pipeline,
+}
+
+impl Recording {
+    /// `on_sound` gets 16-bit mono samples, `rate` per second.
+    pub fn open(device: &str, rate: u32, on_sound: Arc<OnSound>) -> Result<Self, String> {
+        let mut last_error = "no microphone source".to_string();
+        for source in SOURCES {
+            if gst::ElementFactory::find(source).is_none() {
+                continue;
+            }
+            match Self::start(source, device.trim(), rate, Arc::clone(&on_sound)) {
+                Ok(recording) => return Ok(recording),
+                Err(err) => last_error = format!("{source}: {err}"),
+            }
+        }
+        Err(last_error)
+    }
+
+    fn start(
+        source: &str,
+        device: &str,
+        rate: u32,
+        on_sound: Arc<OnSound>,
+    ) -> Result<Self, String> {
+        let description = format!(
+            "{source} name=microphone ! audioconvert ! audioresample \
+             ! audio/x-raw,format=S16LE,layout=interleaved,rate={rate},channels=1 \
+             ! appsink name=sound sync=false"
+        );
+        let pipeline = gst::parse::launch(&description)
+            .map_err(|err| err.to_string())?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| "not a pipeline".to_string())?;
+        set_up_source(&pipeline, source, device);
+        let recording = Self { pipeline };
+        let sink = recording
+            .pipeline
+            .by_name("sound")
+            .and_then(|element| element.downcast::<AppSink>().ok())
+            .ok_or("no sound")?;
+        sink.set_callbacks(
+            AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(sound) = sample.buffer().and_then(|b| b.map_readable().ok()) {
+                        on_sound(&sound);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        play(&recording.pipeline)?;
+        Ok(recording)
+    }
+
+    /// Whether the microphone was unplugged or broke.
+    pub fn is_lost(&self) -> bool {
+        let kinds = [gst::MessageType::Error, gst::MessageType::Eos];
+        self.pipeline
+            .bus()
+            .is_none_or(|bus| bus.pop_filtered(&kinds).is_some())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
 /// An open microphone. Dropping it releases the device.
 pub struct Microphone {
     pipeline: gst::Pipeline,
@@ -174,22 +282,7 @@ impl Microphone {
             game.set_max_bytes(192_000);
             game.set_leaky_type(AppLeakyType::Downstream);
         }
-        if let Some(element) = pipeline.by_name("microphone") {
-            let has = |name: &str| element.find_property(name).is_some();
-            if source == "pulsesrc" {
-                element.set_property("client-name", "The Box");
-                element.set_property("buffer-time", 80_000i64);
-                element.set_property("latency-time", 10_000i64);
-            }
-            if has("provide-clock") {
-                element.set_property("provide-clock", false);
-            }
-            if !device.is_empty() {
-                if let Some(name) = ["device", "target-object"].into_iter().find(|n| has(n)) {
-                    element.set_property(name, device);
-                }
-            }
-        }
+        set_up_source(&pipeline, source, device);
         let microphone = Self { pipeline, game };
         microphone.deliver(on_packet)?;
         let pipeline = &microphone.pipeline;
@@ -200,13 +293,7 @@ impl Microphone {
         if let Some(base) = stream.base_time() {
             pipeline.set_base_time(base);
         }
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| "could not start".to_string())?;
-        let (result, state, _) = pipeline.state(Some(OPEN_TIMEOUT));
-        if result.is_err() || state != gst::State::Playing {
-            return Err("no sound".to_string());
-        }
+        play(pipeline)?;
         Ok(microphone)
     }
 

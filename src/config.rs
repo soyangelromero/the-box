@@ -92,6 +92,44 @@ pub enum ProcessPriority {
     High,
 }
 
+/// What turns the voice of the player into text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationEngine {
+    /// Superwhisper while it is installed, or else The Box.
+    #[default]
+    Auto,
+    /// The program of the same name.
+    Superwhisper,
+    /// The Box itself, with a model that runs on this computer.
+    TheBox,
+}
+
+/// Language the player dictates in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationLanguage {
+    /// The one of the interface.
+    #[default]
+    Auto,
+    Spanish,
+    English,
+    Portuguese,
+    Italian,
+}
+
+impl DictationLanguage {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Auto => crate::i18n::tr("es", "en", "pt"),
+            Self::Spanish => "es",
+            Self::English => "en",
+            Self::Portuguese => "pt",
+            Self::Italian => "it",
+        }
+    }
+}
+
 /// Full application configuration persisted as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -142,6 +180,10 @@ pub struct AppConfig {
     /// Write what a game asks for with the keyboard of the computer instead of
     /// the one Xbox shows.
     pub type_on_computer: bool,
+    /// What dictates into the text box.
+    pub dictation_engine: DictationEngine,
+    /// Language of the dictation of The Box.
+    pub dictation_language: DictationLanguage,
     /// Block known telemetry endpoints.
     pub block_telemetry: bool,
     /// Show the in-stream statistics HUD.
@@ -183,6 +225,8 @@ impl Default for AppConfig {
             enhance_call_audio: true,
             microphone_shortcut: "Ctrl+Shift+m".to_string(),
             type_on_computer: false,
+            dictation_engine: DictationEngine::Auto,
+            dictation_language: DictationLanguage::Auto,
             block_telemetry: true,
             show_stats_hud: false,
             prevent_sleep: true,
@@ -314,6 +358,8 @@ mod tests {
         assert!(config.enhance_call_audio);
         assert_eq!(config.microphone_shortcut, "Ctrl+Shift+m");
         assert!(!config.type_on_computer);
+        assert_eq!(config.dictation_engine, DictationEngine::Auto);
+        assert_eq!(config.dictation_language, DictationLanguage::Auto);
         assert!(config.block_telemetry);
         assert!(!config.show_stats_hud);
         assert!(config.prevent_sleep);

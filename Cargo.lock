@@ -1506,10 +1506,11 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "the-box"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "evdev",
+ "flate2",
  "glow",
  "gstreamer",
  "gstreamer-allocators",
@@ -1523,6 +1524,7 @@ dependencies = [
  "pango",
  "serde",
  "serde_json",
+ "tinyasr",
  "ureq",
  "url",
  "uuid",
@@ -1577,6 +1579,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

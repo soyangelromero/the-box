@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -15,12 +15,17 @@ use gtk4::{
 };
 
 use super::art::Icon;
+use super::dictation::{engine_in_use, Dictation, DictationChoice, News, Phase};
 use super::shortcut::Shortcut;
 use super::{icons, layout};
-use crate::config::{AppConfig, BypassCountry, CodecProfile, ProcessPriority, StreamResolution};
+use crate::config::{
+    AppConfig, BypassCountry, CodecProfile, DictationEngine, DictationLanguage, ProcessPriority,
+    StreamResolution,
+};
 use crate::i18n::{tr, Language};
 use crate::regions::{RegionPingResult, AZURE_REGIONS};
 use crate::smooth;
+use crate::speech::{self, ModelState};
 use crate::types::MemorySnapshot;
 use crate::types::PluginDiagnostics;
 use crate::voice::MicrophoneInfo;
@@ -47,6 +52,8 @@ pub enum SettingsAction {
     RefreshMemory,
     OpenLog,
     CopyLog,
+    /// Gets the model The Box dictates with.
+    DownloadDictation,
 }
 
 /// Sidebar categories of the Settings modal.
@@ -82,6 +89,8 @@ pub struct SettingsDraft {
     pub microphone_cleanup: bool,
     pub enhance_call_audio: bool,
     pub microphone_shortcut: String,
+    pub dictation_engine: DictationEngine,
+    pub dictation_language: DictationLanguage,
     pub prevent_sleep: bool,
     pub process_priority: ProcessPriority,
     /// Kept apart from the rest, which is shared with the other The Box.
@@ -110,6 +119,8 @@ impl SettingsDraft {
             microphone_cleanup: config.microphone_cleanup,
             enhance_call_audio: config.enhance_call_audio,
             microphone_shortcut: Shortcut::microphone(&config.microphone_shortcut).to_text(),
+            dictation_engine: config.dictation_engine,
+            dictation_language: config.dictation_language,
             prevent_sleep: config.prevent_sleep,
             process_priority: config.process_priority,
             extra_smoothness: smooth::is_enabled(),
@@ -236,6 +247,8 @@ pub fn apply_form_to_config(
     config.microphone_cleanup = draft.microphone_cleanup;
     config.enhance_call_audio = draft.enhance_call_audio;
     config.microphone_shortcut = draft.microphone_shortcut.clone();
+    config.dictation_engine = draft.dictation_engine;
+    config.dictation_language = draft.dictation_language;
     config.prevent_sleep = draft.prevent_sleep;
     config.process_priority = draft.process_priority;
     Ok(config)
@@ -663,6 +676,49 @@ fn decoder_text(decoder: Option<&str>) -> String {
     format!("{kind}  ·  {name}")
 }
 
+fn dictation_engine_labels() -> Vec<String> {
+    vec!["Superwhisper".to_string(), "The Box".to_string()]
+}
+
+fn dictation_engine_to_index(engine: DictationEngine) -> u32 {
+    u32::from(engine_in_use(engine) == DictationEngine::TheBox)
+}
+
+/// The engine of a row. The one that was `saved` stays as it is if the row still
+/// means the same.
+fn dictation_engine_from_index(index: u32, saved: DictationEngine) -> DictationEngine {
+    match index {
+        index if index == dictation_engine_to_index(saved) => saved,
+        0 => DictationEngine::Superwhisper,
+        _ => DictationEngine::TheBox,
+    }
+}
+
+const DICTATION_LANGUAGES: [DictationLanguage; 5] = [
+    DictationLanguage::Auto,
+    DictationLanguage::Spanish,
+    DictationLanguage::English,
+    DictationLanguage::Portuguese,
+    DictationLanguage::Italian,
+];
+
+fn dictation_language_labels() -> Vec<String> {
+    let app = tr("El de la aplicación", "The app's", "O do aplicativo");
+    [app, "Español", "English", "Português", "Italiano"]
+        .map(str::to_string)
+        .to_vec()
+}
+
+fn dictation_language_to_index(language: DictationLanguage) -> u32 {
+    let mut languages = DICTATION_LANGUAGES.iter();
+    languages.position(|one| *one == language).unwrap_or(0) as u32
+}
+
+fn dictation_language_from_index(index: u32) -> DictationLanguage {
+    let language = DICTATION_LANGUAGES.get(index as usize);
+    language.copied().unwrap_or_default()
+}
+
 /// Every microphone to offer, the chosen one included even while unplugged.
 fn microphone_choices(chosen: &str, found: &[MicrophoneInfo]) -> Vec<MicrophoneInfo> {
     let mut choices = vec![MicrophoneInfo {
@@ -741,6 +797,16 @@ struct SettingsInner {
     shortcut: Cell<Shortcut>,
     /// Whether the next keys are the new shortcut.
     shortcut_wanted: Cell<bool>,
+    dictation_dd: DropDown,
+    dictation_language_dd: DropDown,
+    /// What only matters while The Box dictates.
+    dictation_rows: GtkBox,
+    dictation_button: Button,
+    remove_dictation_button: Button,
+    dictation_note: Label,
+    /// A dictation to try how it goes, and what came out of it.
+    dictation: Rc<Dictation>,
+    dictation_result: RefCell<Option<String>>,
     prevent_sleep_check: Switch,
     priority_dd: DropDown,
     ram_label: Label,
@@ -767,6 +833,7 @@ impl SettingsInner {
         }
         self.body_scroll.vadjustment().set_value(0.0);
         self.want_shortcut(false);
+        self.stop_dictation();
     }
 
     fn load_config(&self, config: &AppConfig) {
@@ -807,6 +874,11 @@ impl SettingsInner {
         self.shortcut
             .set(Shortcut::microphone(&config.microphone_shortcut));
         self.want_shortcut(false);
+        self.dictation_dd
+            .set_selected(dictation_engine_to_index(config.dictation_engine));
+        self.dictation_language_dd
+            .set_selected(dictation_language_to_index(config.dictation_language));
+        self.stop_dictation();
         self.prevent_sleep_check.set_active(config.prevent_sleep);
         self.priority_dd
             .set_selected(priority_to_index(config.process_priority));
@@ -885,6 +957,13 @@ impl SettingsInner {
             microphone_cleanup: self.microphone_cleanup_check.is_active(),
             enhance_call_audio: self.enhance_call_audio_check.is_active(),
             microphone_shortcut: self.shortcut.get().to_text(),
+            dictation_engine: dictation_engine_from_index(
+                self.dictation_dd.selected(),
+                self.base_config.borrow().dictation_engine,
+            ),
+            dictation_language: dictation_language_from_index(
+                self.dictation_language_dd.selected(),
+            ),
             prevent_sleep: self.prevent_sleep_check.is_active(),
             process_priority: priority_from_index(self.priority_dd.selected()),
             extra_smoothness: self.smoothness_check.is_active(),
@@ -1063,6 +1142,96 @@ impl SettingsInner {
         *self.microphone_ids.borrow_mut() = choices.into_iter().map(|choice| choice.id).collect();
     }
 
+    fn stop_dictation(&self) {
+        self.dictation.unfollow();
+        self.dictation_result.replace(None);
+        self.render_dictation();
+    }
+
+    /// Downloads the model if it is missing, or else tries the dictation with
+    /// what the form says, saved or not.
+    fn press_dictation(&self) {
+        match speech::model_state() {
+            ModelState::Downloading(_) => return,
+            ModelState::Ready => {}
+            ModelState::Missing | ModelState::Failed => {
+                return (self.on_action)(SettingsAction::DownloadDictation);
+            }
+        }
+        if self.dictation.phase() == Phase::Idle {
+            self.dictation_result.replace(None);
+            self.dictation.follow(DictationChoice {
+                engine: DictationEngine::TheBox,
+                language: dictation_language_from_index(self.dictation_language_dd.selected()),
+                microphone: self.chosen_microphone(),
+            });
+        }
+        self.dictation.toggle();
+    }
+
+    fn hear(&self, news: News) {
+        match news {
+            News::Phase => {}
+            News::Failed(problem) => {
+                self.dictation_result
+                    .replace(Some(problem.text().to_string()));
+            }
+            News::Text(text) => {
+                self.dictation_result.replace(Some(format!("«{text}»")));
+            }
+        }
+        self.render_dictation();
+    }
+
+    fn render_dictation(&self) {
+        let own = self.dictation_dd.selected() == 1;
+        self.dictation_rows.set_visible(own);
+        let state = speech::model_state();
+        let phase = self.dictation.phase();
+        let label = match (state, phase) {
+            (ModelState::Missing | ModelState::Failed, _) => {
+                let text = tr("Descargar", "Download", "Baixar");
+                format!("{text} ({}\u{a0}MB)", speech::DOWNLOAD_MB)
+            }
+            (ModelState::Downloading(percent), _) => {
+                let text = tr("Descargando…", "Downloading…", "Baixando…");
+                format!("{text} {percent}\u{a0}%")
+            }
+            (_, Phase::Idle) => tr("Probar", "Try it", "Testar").to_string(),
+            (_, Phase::Opening) => tr("Abriendo…", "Opening…", "Abrindo…").to_string(),
+            (_, Phase::Listening) => tr("Terminar", "Finish", "Terminar").to_string(),
+            (_, Phase::Writing) => tr("Escribiendo…", "Writing…", "Escrevendo…").to_string(),
+        };
+        self.dictation_button.set_label(&label);
+        self.remove_dictation_button
+            .set_visible(state == ModelState::Ready && phase == Phase::Idle);
+        let result = self.dictation_result.borrow();
+        let note = match (&*result, state, phase) {
+            (_, ModelState::Failed, _) => tr(
+                "No se pudo descargar. Revisa tu conexión y prueba otra vez.",
+                "It could not be downloaded. Check your connection and try again.",
+                "Não foi possível baixar. Verifique sua conexão e tente de novo.",
+            ),
+            (_, _, Phase::Listening) => tr(
+                "Te escuchamos. Di algo y pulsa Terminar.",
+                "We are listening. Say something and press Finish.",
+                "Estamos ouvindo. Diga algo e pressione Terminar.",
+            ),
+            (Some(result), _, _) => result,
+            _ => tr(
+                "Tu voz se convierte en texto aquí mismo, sin salir de tu PC. Se descarga una sola vez.",
+                "Your voice becomes text right here, without leaving your PC. It is downloaded only once.",
+                "Sua voz vira texto aqui mesmo, sem sair do seu PC. É baixado uma única vez.",
+            ),
+        };
+        self.dictation_note.set_label(note);
+        if phase != Phase::Idle || result.is_some() {
+            // What it says is at the end of the page.
+            let position = self.body_scroll.vadjustment();
+            position.set_value(position.upper());
+        }
+    }
+
     fn want_shortcut(&self, wanted: bool) {
         self.shortcut_wanted.set(wanted);
         self.render_shortcut();
@@ -1188,6 +1357,7 @@ impl SettingsInner {
         self.render_gamepads();
         self.render_microphones(&self.chosen_microphone());
         self.render_shortcut();
+        self.render_dictation();
         self.render_ram();
         self.render_diagnostics();
         self.render_decoder();
@@ -1287,6 +1457,29 @@ fn wire_handlers(inner: &Rc<SettingsInner>) {
             }
         });
         inner.shortcut_button.add_controller(focus);
+    }
+    {
+        let weak = Rc::downgrade(inner);
+        inner.dictation_dd.connect_selected_notify(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.stop_dictation();
+            }
+        });
+        let weak = Rc::downgrade(inner);
+        inner.dictation_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.press_dictation();
+            }
+        });
+        let weak = Rc::downgrade(inner);
+        inner.remove_dictation_button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                // It is about to hide.
+                inner.dictation_button.grab_focus();
+                speech::remove_model();
+                inner.stop_dictation();
+            }
+        });
     }
     let simple_buttons = [
         (&inner.rescan_button, SettingsAction::RescanGamepads),
@@ -1752,6 +1945,64 @@ fn build_settings_inner(
         )
     });
     voice_page.append(&voice_section);
+
+    let dictation_section = make_section(
+        &mut refreshers,
+        Some(|| tr("Dictado", "Dictation", "Ditado")),
+    );
+    let dictation_dd = make_dropdown(&mut refreshers, dictation_engine_labels);
+    make_field(
+        &dictation_section,
+        &mut refreshers,
+        || tr("Dictar con", "Dictate with", "Ditar com"),
+        &dictation_dd,
+    );
+    append_hint(&dictation_section, &mut refreshers, || {
+        tr(
+            "Para hablar en vez de escribir cuando un juego te pide un texto. Superwhisper es un programa aparte.",
+            "To talk instead of typing when a game asks you for a text. Superwhisper is a separate program.",
+            "Para falar em vez de digitar quando um jogo pede um texto. O Superwhisper é um programa à parte.",
+        )
+    });
+    let dictation_rows = GtkBox::new(Orientation::Vertical, 0);
+    let dictation_language_dd = make_dropdown(&mut refreshers, dictation_language_labels);
+    make_field(
+        &dictation_rows,
+        &mut refreshers,
+        || {
+            tr(
+                "Idioma en el que hablas",
+                "Language you speak",
+                "Idioma em que você fala",
+            )
+        },
+        &dictation_language_dd,
+    );
+    let dictation_actions = GtkBox::new(Orientation::Horizontal, 8);
+    let remove_dictation_button = make_button(&mut refreshers, "secondary", || {
+        tr("Borrar", "Delete", "Excluir")
+    });
+    let dictation_button = Button::new();
+    dictation_button.add_css_class("secondary");
+    dictation_actions.append(&remove_dictation_button);
+    dictation_actions.append(&dictation_button);
+    make_field(
+        &dictation_rows,
+        &mut refreshers,
+        || {
+            tr(
+                "Dictado de The Box",
+                "The Box dictation",
+                "Ditado do The Box",
+            )
+        },
+        &dictation_actions,
+    );
+    let dictation_note = make_label("", "settings-note");
+    dictation_note.set_wrap(true);
+    dictation_rows.append(&dictation_note);
+    dictation_section.append(&dictation_rows);
+    voice_page.append(&dictation_section);
     stack.add_named(&voice_page, Some("voice"));
 
     // System & diagnostics
@@ -1875,7 +2126,7 @@ fn build_settings_inner(
     clamp.set_vexpand(true);
     root.append(&clamp);
 
-    Rc::new(SettingsInner {
+    Rc::new_cyclic(|weak: &Weak<SettingsInner>| SettingsInner {
         on_action,
         root,
         stack,
@@ -1929,6 +2180,21 @@ fn build_settings_inner(
         shortcut_button,
         shortcut: Cell::new(Shortcut::microphone(&config.microphone_shortcut)),
         shortcut_wanted: Cell::new(false),
+        dictation_dd,
+        dictation_language_dd,
+        dictation_rows,
+        dictation_button,
+        remove_dictation_button,
+        dictation_note,
+        dictation: Dictation::new({
+            let weak = weak.clone();
+            move |news| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.hear(news);
+                }
+            }
+        }),
+        dictation_result: RefCell::new(None),
         prevent_sleep_check,
         priority_dd,
         ram_label,
@@ -1994,6 +2260,15 @@ impl SettingsView {
         let chosen = self.inner.chosen_microphone();
         *self.inner.microphones.borrow_mut() = list;
         self.inner.render_microphones(&chosen);
+    }
+
+    /// The model of the dictation changed.
+    pub fn refresh_dictation(&self) {
+        self.inner.render_dictation();
+    }
+
+    pub fn stop_dictation(&self) {
+        self.inner.stop_dictation();
     }
 
     pub fn set_memory_snapshot(&self, snapshot: &MemorySnapshot) {
@@ -2148,6 +2423,8 @@ mod tests {
         draft.microphone_cleanup = false;
         draft.enhance_call_audio = false;
         draft.microphone_shortcut = "F8".to_string();
+        draft.dictation_engine = DictationEngine::TheBox;
+        draft.dictation_language = DictationLanguage::Italian;
         draft.prevent_sleep = false;
         draft.process_priority = ProcessPriority::High;
 
@@ -2183,8 +2460,28 @@ mod tests {
         assert!(!merged.microphone_cleanup);
         assert!(!merged.enhance_call_audio);
         assert_eq!(merged.microphone_shortcut, "F8");
+        assert_eq!(merged.dictation_engine, DictationEngine::TheBox);
+        assert_eq!(merged.dictation_language, DictationLanguage::Italian);
         assert!(!merged.prevent_sleep);
         assert_eq!(merged.process_priority, ProcessPriority::High);
+    }
+
+    #[test]
+    fn the_dictation_only_changes_when_another_is_chosen() {
+        for saved in [
+            DictationEngine::Auto,
+            DictationEngine::Superwhisper,
+            DictationEngine::TheBox,
+        ] {
+            let row = dictation_engine_to_index(saved);
+            assert_eq!(dictation_engine_from_index(row, saved), saved);
+            let other = dictation_engine_from_index(1 - row, saved);
+            assert_eq!(dictation_engine_to_index(other), 1 - row);
+        }
+        for language in DICTATION_LANGUAGES {
+            let row = dictation_language_to_index(language);
+            assert_eq!(dictation_language_from_index(row), language);
+        }
     }
 
     #[test]

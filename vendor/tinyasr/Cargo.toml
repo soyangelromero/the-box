@@ -1,0 +1,27 @@
+# The sources are the ones of https://github.com/dkaraush/tinyasr, untouched, at
+# commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84. They are kept here because the
+# version on crates.io is older and has another license, and because Cargo would
+# download the 2 GB of models of that repository to get them. Only this file is ours.
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight speech recognition"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = "allow"

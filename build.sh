@@ -14,5 +14,6 @@ install -m755 "$CARGO_TARGET_DIR/release/the-box" install.sh "$app/"
 install -m644 assets/the-box.svg README.md LICENSE "$app/"
 install -m644 assets/fonts/OFL.txt "$app/LICENSE-SELAWIK.txt"
 install -m644 assets/FLUENT-ICONS-LICENSE.txt "$app/LICENSE-FLUENT-ICONS.txt"
+install -m644 vendor/tinyasr/LICENSE "$app/LICENSE-TINYASR.txt"
 tar --owner=0 --group=0 -C "$stage" -czf "$out" the-box
 sha256sum "$out"

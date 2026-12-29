@@ -21,6 +21,7 @@ mod packages;
 mod protocol;
 mod recents;
 mod smooth;
+mod speech;
 mod stop;
 mod ui;
 mod voice;
@@ -148,6 +149,14 @@ fn run_check() {
         }
     );
     println!(
+        "Dictation: {}",
+        if speech::model_state() == speech::ModelState::Ready {
+            "ready"
+        } else {
+            "not downloaded"
+        }
+    );
+    println!(
         "AppSink:   {}",
         if plugins.appsink { "OK" } else { "MISSING" }
     );
@@ -198,6 +207,13 @@ fn main() -> io::Result<()> {
         Some("--check") => {
             run_check();
             return Ok(());
+        }
+        // Only for The Box itself, which runs it to dictate.
+        Some(speech::DICTATE_FLAG) => {
+            let mut options = env::args().skip(2);
+            let language = options.next().unwrap_or_default();
+            let device = options.next().unwrap_or_default();
+            std::process::exit(speech::run_dictation(&language, &device));
         }
         #[cfg(feature = "preview")]
         Some("--preview") => {

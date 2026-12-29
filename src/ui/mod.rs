@@ -46,6 +46,7 @@ use gtk4::{
 
 use art::{Backdrop, ConsoleModel, Icon, Mark, Scene};
 use covers::{CoverLoader, CoverRequest, CoverResult};
+use dictation::DictationChoice;
 use home::{HomeCallbacks, HomeView};
 use library::{LibraryView, WithdrawCover};
 use login::{LoginAction, LoginView};
@@ -65,6 +66,7 @@ use crate::media::{self, StreamController};
 use crate::recents::{self, Recent};
 use crate::regions::{self, RegionPingResult};
 use crate::smooth;
+use crate::speech;
 use crate::sys_opt::{self, SleepInhibitor};
 use crate::types::MemorySnapshot;
 use crate::types::{
@@ -199,6 +201,8 @@ enum UiMessage {
         names: Vec<String>,
     },
     Microphones(Vec<MicrophoneInfo>),
+    /// The model of the dictation is on its way, here or gone.
+    DictationModel,
     MemoryMeasured {
         snapshot: MemorySnapshot,
     },
@@ -601,14 +605,24 @@ fn build_app(app: &Application, initial_config: AppConfig) -> Rc<AppState> {
 
         let settings_root = settings_view.root().clone();
         settings_root.set_visible(false);
-        let text_box = TextBox::new({
-            let weak = weak.clone();
-            Rc::new(move |text| {
-                if let Some(state) = weak.upgrade() {
-                    state.answer_text(text);
+        let text_box = TextBox::new(
+            {
+                let weak = weak.clone();
+                Rc::new(move |text| {
+                    if let Some(state) = weak.upgrade() {
+                        state.answer_text(text);
+                    }
+                })
+            },
+            {
+                let weak = weak.clone();
+                move || {
+                    if let Some(state) = weak.upgrade() {
+                        state.download_dictation();
+                    }
                 }
-            })
-        });
+            },
+        );
 
         let toast_label = Label::new(None);
         toast_label.add_css_class("toast");
@@ -1793,6 +1807,10 @@ impl AppState {
                 self.settings_view.set_memory_snapshot(&snapshot);
             }
             UiMessage::Microphones(list) => self.settings_view.set_microphones(list),
+            UiMessage::DictationModel => {
+                self.settings_view.refresh_dictation();
+                self.text_box.refresh_dictation();
+            }
             UiMessage::Pad(action) => self.handle_pad(action),
         }
     }
@@ -2738,7 +2756,8 @@ impl AppState {
         }
         self.main_box.set_can_focus(false);
         self.settings_root.set_can_focus(false);
-        self.text_box.open(request);
+        let dictation = DictationChoice::from_config(&self.config.borrow());
+        self.text_box.open(request, dictation);
         self.sync_pad();
     }
 
@@ -2824,6 +2843,7 @@ impl AppState {
             return;
         }
         self.settings_open.set(false);
+        self.settings_view.stop_dictation();
         self.settings_root.set_visible(false);
         self.main_box.set_can_focus(true);
         self.player_view.set_settings_open(false);
@@ -2929,7 +2949,13 @@ impl AppState {
             }
             SettingsAction::OpenLog => self.open_stream_log(),
             SettingsAction::CopyLog => self.copy_stream_log(),
+            SettingsAction::DownloadDictation => self.download_dictation(),
         }
+    }
+
+    fn download_dictation(&self) {
+        let tx = self.ui_tx.clone();
+        speech::download_model(move || tx.send(UiMessage::DictationModel));
     }
 
     fn open_stream_log(self: &Rc<Self>) {
